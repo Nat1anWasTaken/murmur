@@ -71,7 +71,7 @@ murmur can act as an [MCP](https://modelcontextprotocol.io) server, so an AI age
 | Turn on | Settings → Features → MCP server → HTTP server | nothing to turn on |
 | Address | `http://127.0.0.1:7337/mcp` (port is configurable) | stdin/stdout |
 
-The MCP server page has buttons that copy a ready-made `mcpServers` entry for either one. For Claude Code:
+The MCP server page has buttons that copy a ready-made `mcpServers` entry for either one, and `mur mcp config` (stdio) or `mur mcp config --http` prints it. `mur mcp --help` explains all of this, including the tools, so an agent that has only the binary can set itself up. For Claude Code:
 
 ```sh
 claude mcp add --transport http murmur http://127.0.0.1:7337/mcp   # HTTP, with murmur open

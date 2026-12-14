@@ -3,8 +3,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
-
 use super::{Button, Context, Feature, Outcome, Status};
 use crate::mcp::{self, HttpServer, Server};
 use crate::providers::Settings;
@@ -40,7 +38,7 @@ struct State {
     failed: Option<(u16, String)>,
 }
 
-fn port(s: &Settings) -> u16 {
+pub fn port(s: &Settings) -> u16 {
     get_int(s, "http_port").clamp(1, 65535) as u16
 }
 
@@ -123,11 +121,8 @@ impl Feature for Mcp {
 
     fn press(&self, id: &str, s: &Settings) -> Result<Outcome, String> {
         let config = match id {
-            "copy_http" => json!({ "mcpServers": { "murmur": { "type": "http", "url": mcp::url(port(s)) } } }),
-            "copy_stdio" => {
-                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "mur".into());
-                json!({ "mcpServers": { "murmur": { "command": exe, "args": ["mcp"] } } })
-            }
+            "copy_http" => mcp::http_config(port(s)),
+            "copy_stdio" => mcp::stdio_config(),
             _ => return Err(format!("Unknown action {id}")),
         };
         let mut message = "Copied. Paste it into your MCP client's config.".to_string();

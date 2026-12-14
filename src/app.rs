@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::{self, Capture, Level};
 use crate::config::{self, Config, Registry, general_schema};
-use crate::control::{self, Command, Format, Request};
+use crate::control::{self, Client, Command, Format, Request};
 use crate::features::{self, Button, Feature, Outcome};
 use crate::input::TextInput;
 use crate::providers::schema::{self, Choice, Effect, Field, Kind, get_bool, get_float, get_int, get_str};
@@ -826,20 +826,26 @@ impl App {
         self.toast(format!("Speaker labels {}{note}", if on { "on" } else { "off" }));
     }
 
-    // ---------- commands from MCP clients ----------
+    // ---------- commands from MCP clients and `mur` commands ----------
 
     pub fn on_command(&mut self, req: Request) {
-        let reply = self.run_command(req.command);
+        let reply = self.run_command(req.from, req.command);
         let _ = req.reply.send(reply);
     }
 
-    fn run_command(&mut self, c: Command) -> control::Reply {
+    fn run_command(&mut self, from: Client, c: Command) -> control::Reply {
+        let by = match from {
+            Client::Mcp => "by an MCP client",
+            Client::Cli => "from the command line",
+        };
         match c {
             Command::Status => Ok(to_json(&self.status())),
             Command::Transcript { format, timestamps, from_segment } => {
                 let ts = timestamps.unwrap_or_else(|| self.cfg.show_timestamps());
                 Ok(match format {
                     Format::Json => to_json(&self.segments(from_segment)),
+                    // `mur transcript` prints nothing, so its output stays the transcript.
+                    _ if self.transcript.is_empty() && from == Client::Cli => String::new(),
                     _ if self.transcript.is_empty() => "The transcript is empty.".into(),
                     Format::Text => self.transcript.export(false, ts),
                     Format::Markdown => self.transcript.export(true, ts),
@@ -854,14 +860,16 @@ impl App {
                 match self.try_start() {
                     Ok(()) => {
                         let p = self.provider();
-                        self.toast("Recording started by an MCP client");
+                        self.toast(format!("Recording started {by}"));
                         Ok(format!("Recording with {} ({}) from {}.", p.name(), p.summary(&self.cfg.settings(p.id())), self.device_label()))
                     }
-                    Err(StartError::NoKey(p)) => Err(format!(
-                        "There's no {} API key. The user has to add one in murmur's settings{}.",
-                        p.name(),
-                        p.env_var().map(|e| format!(" or set ${e}")).unwrap_or_default()
-                    )),
+                    Err(StartError::NoKey(p)) => {
+                        let env = p.env_var().map(|e| format!(" or set ${e}")).unwrap_or_default();
+                        Err(match from {
+                            Client::Mcp => format!("There's no {} API key. The user has to add one in murmur's settings{env}.", p.name()),
+                            Client::Cli => format!("There's no {} API key. Add one in murmur's settings (press ,){env}.", p.name()),
+                        })
+                    }
                     Err(StartError::Other(e)) => Err(e),
                 }
             }
@@ -870,13 +878,17 @@ impl App {
                     return Ok("Not recording.".into());
                 }
                 self.stop();
-                self.toast("Recording stopped by an MCP client");
+                self.toast(format!("Recording stopped {by}"));
                 Ok("Stopping. The provider finalizes the last words before the session ends.".into())
             }
             Command::Clear { force } => {
                 if self.transcript.dirty && !self.transcript.is_empty() && !force {
                     let words = self.transcript.word_count();
-                    return Err(format!("The transcript has {} unsaved words. Pass force: true to delete it anyway.", fmt_num(words)));
+                    let how = match from {
+                        Client::Mcp => "Pass force: true",
+                        Client::Cli => "Run `mur clear --force`",
+                    };
+                    return Err(format!("The transcript has {} unsaved words. {how} to delete it anyway.", fmt_num(words)));
                 }
                 self.clear();
                 Ok("Cleared the transcript.".into())
@@ -919,6 +931,7 @@ impl App {
             },
             unsaved: t.dirty && !t.is_empty(),
             saved_path: self.saved_path.as_deref().map(config::tilde),
+            timestamps: self.cfg.show_timestamps(),
         }
     }
 
@@ -1776,7 +1789,7 @@ mod tests {
     }
 
     fn cmd(a: &mut App, c: Command) -> control::Reply {
-        a.run_command(c)
+        a.run_command(Client::Mcp, c)
     }
 
     #[tokio::test]
@@ -1804,7 +1817,10 @@ mod tests {
         let text = cmd(&mut a, Command::Transcript { format: Format::Text, timestamps: Some(false), from_segment: 0 }).unwrap();
         assert!(text.starts_with("Alice: hello there"), "{text}");
 
-        assert!(cmd(&mut a, Command::Clear { force: false }).is_err(), "unsaved text needs force");
+        let err = cmd(&mut a, Command::Clear { force: false }).unwrap_err();
+        assert!(err.contains("force: true"), "unsaved text needs force: {err}");
+        let err = a.run_command(Client::Cli, Command::Clear { force: false }).unwrap_err();
+        assert!(err.contains("mur clear --force"), "the command line gets its own flag: {err}");
         cmd(&mut a, Command::Clear { force: true }).unwrap();
         assert!(a.transcript.is_empty());
     }

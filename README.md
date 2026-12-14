@@ -60,6 +60,22 @@ Everything is clickable: header chips, footer buttons, settings rows and dialog 
 
 Settings has a page for General, one per provider under **Providers**, and one per feature under **Features**. ↑↓ moves between fields, Enter edits (or opens a list you can filter by typing), ←/→ changes toggles, numbers and lists, Tab or 1–9 switches pages, `t` tests the API key and `v` shows keys. You can paste a key straight onto the API key row. Changes save immediately.
 
+## Command line
+
+While murmur is open, you can drive it from another terminal or a script. These commands do what the MCP tools below do:
+
+```sh
+mur status                    # recording state, provider, device, word count, speakers
+mur start                     # start recording; mur stop stops it
+mur transcript                # print the transcript (--format markdown|json, --no-timestamps)
+mur transcript --follow       # keep printing new text as it's transcribed, until Ctrl+C
+mur transcript -f --json      # the same as JSON Lines, one segment per line
+mur rename-speaker 0 Alice    # speaker ids come from mur status
+mur clear                     # refuses unsaved text unless --force is given
+```
+
+`mur <command> --help` lists each one's options. They print to stdout and exit with status 1 when murmur refuses or isn't open, so they work in scripts: `mur transcript > notes.txt`, `mur status --json | jq .words`. The window shows a notice when the command line starts or stops a recording. The commands reach the window through a socket in the config directory (`murmur.sock`, mode 0600) or, on Windows, a named pipe for your user that refuses remote clients. If you open a second window, commands still go to the first. MCP's **Allow control** setting doesn't apply here, because these commands come from you.
+
 ## MCP server
 
 murmur can act as an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude Code, Claude Desktop, Cursor, …) can follow a meeting as it's transcribed, start and stop recording, and name speakers. There are two ways to connect:
@@ -122,4 +138,4 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests
 
 Releases are automated with [release-plz](https://release-plz.dev). Every push to `main` updates a release PR that bumps the version and writes `CHANGELOG.md` from the [conventional commit](https://www.conventionalcommits.org) messages since the last release. Merging that PR publishes the new version to crates.io through Trusted Publishing, then tags `vX.Y.Z` and creates a GitHub release.
 
-Each provider implements the `Provider` trait in `src/providers/` and describes its settings as a schema, so the settings screen renders it without provider-specific UI code. Optional features work the same way: a `Feature` in `src/features/` declares its fields and buttons, gets `apply` at startup and whenever its settings change, and gets a page under Features. A field can declare an `Effect` (restart the recording, re-render the transcript) instead of the app matching on key names. Anything outside the UI, like the MCP server, changes app state by sending a `Command` through `control::Control` to the event loop.
+Each provider implements the `Provider` trait in `src/providers/` and describes its settings as a schema, so the settings screen renders it without provider-specific UI code. Optional features work the same way: a `Feature` in `src/features/` declares its fields and buttons, gets `apply` at startup and whenever its settings change, and gets a page under Features. A field can declare an `Effect` (restart the recording, re-render the transcript) instead of the app matching on key names. Anything outside the UI, like the MCP server or the `mur` commands (`src/cli.rs`, reaching the window through `src/ipc.rs`), changes app state by sending a `Command` through `control::Control` to the event loop.

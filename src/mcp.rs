@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::{Command, Control, Format, Reply};
+use crate::control::{Client, Command, Control, Format, Reply};
 
 pub const PATH: &str = "/mcp";
 
@@ -42,22 +42,10 @@ next_segment as from_segment on the next call, so you only get new text. \
 Speaker ids (speaker_id) stay the same for a whole transcript; rename_speaker gives one a name.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum FormatArg {
-    /// Paragraphs with speaker names.
-    #[default]
-    Text,
-    /// Paragraphs with bold speaker names.
-    Markdown,
-    /// Segments with speaker ids, times in seconds, and the in-progress text.
-    Json,
-}
-
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct TranscriptArgs {
     /// Output format: "text" (default), "markdown" or "json".
     #[serde(default)]
-    pub format: FormatArg,
+    pub format: Format,
     /// Include paragraph start times in text and markdown output. Defaults to
     /// the user's Timestamps setting.
     #[serde(default)]
@@ -111,7 +99,7 @@ impl Server {
                               Allow control). Reading the transcript still works."
                 .into()));
         }
-        reply(self.control.call(command).await)
+        reply(self.control.call(Client::Mcp, command).await)
     }
 }
 
@@ -119,17 +107,13 @@ impl Server {
 impl Server {
     #[tool(description = "Recording state, active provider, input device, elapsed time, word count and speakers.")]
     async fn get_status(&self) -> Result<CallToolResult, ErrorData> {
-        reply(self.control.call(Command::Status).await)
+        reply(self.control.call(Client::Mcp, Command::Status).await)
     }
 
     #[tool(description = "The transcript so far. Use format \"json\" with from_segment to follow a live recording incrementally.")]
     async fn get_transcript(&self, Parameters(a): Parameters<TranscriptArgs>) -> Result<CallToolResult, ErrorData> {
-        let format = match a.format {
-            FormatArg::Text => Format::Text,
-            FormatArg::Markdown => Format::Markdown,
-            FormatArg::Json => Format::Json,
-        };
-        reply(self.control.call(Command::Transcript { format, timestamps: a.timestamps, from_segment: a.from_segment }).await)
+        let command = Command::Transcript { format: a.format, timestamps: a.timestamps, from_segment: a.from_segment };
+        reply(self.control.call(Client::Mcp, command).await)
     }
 
     #[tool(description = "Start recording from the microphone and transcribing. New text is added to the current transcript.")]

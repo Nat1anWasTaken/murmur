@@ -1,9 +1,11 @@
 mod app;
 mod audio;
+mod cli;
 mod config;
 mod control;
 mod features;
 mod input;
+mod ipc;
 mod mcp;
 mod providers;
 mod transcript;
@@ -23,19 +25,30 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-const HELP: &str = "murmur: real-time transcription in your terminal
+fn help() -> String {
+    format!(
+        "murmur: real-time transcription in your terminal
 
 Usage: mur [--demo]
+       mur <command> [options]
        mur mcp [--demo]
 
-  mcp           Run as an MCP server for AI agents. See `mur mcp --help` for
-                how to connect an agent, the tools, and the HTTP option.
   --demo        Use a scripted conversation (no API key, no mic)
   -h, --help    Show this help
   -V, --version Show the version
 
+Commands control the murmur window open in another terminal:
+{commands}
+Run `mur <command> --help` for its options.
+
+  mcp           Run as an MCP server for AI agents. See `mur mcp --help` for
+                how to connect an agent, the tools, and the HTTP option.
+
 Settings, including API keys, are stored in ~/.config/murmur/config.toml
-(or $XDG_CONFIG_HOME/murmur). Press , inside the app to edit them.";
+(or $XDG_CONFIG_HOME/murmur). Press , inside the app to edit them.",
+        commands = cli::help_lines()
+    )
+}
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
@@ -94,6 +107,9 @@ fn mcp_args(args: &[String]) -> bool {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| cli::is_command(a)) {
+        std::process::exit(cli::run(&args).await);
+    }
     let mut demo = false;
     let mcp_mode = args.first().is_some_and(|a| a == "mcp");
     if mcp_mode {
@@ -103,7 +119,7 @@ async fn main() -> Result<()> {
             match a.as_str() {
                 "--demo" => demo = true,
                 "-h" | "--help" => {
-                    println!("{HELP}");
+                    println!("{}", help());
                     return Ok(());
                 }
                 "-V" | "--version" => {
@@ -111,7 +127,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 other => {
-                    eprintln!("unknown argument: {other}\n\n{HELP}");
+                    eprintln!("unknown argument: {other}\n\n{}", help());
                     std::process::exit(2);
                 }
             }
@@ -169,10 +185,24 @@ async fn main() -> Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let listener = match ipc::Listener::start(control.clone()) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            tracing::warn!("{}", e.message());
+            match e {
+                ipc::StartError::Taken => app.toast(e.message()),
+                ipc::StartError::Failed(_) => app.toast_err(e.message()),
+            }
+            None
+        }
+    };
     app.start_features(features::Context { control, events: app_tx });
     let result = run(&mut terminal, &mut app, &mut app_rx, &mut prov_rx, &mut cmd_rx).await;
     app.abort();
     app.stop_features();
+    if let Some(l) = listener {
+        l.stop();
+    }
     restore_terminal();
     result
 }

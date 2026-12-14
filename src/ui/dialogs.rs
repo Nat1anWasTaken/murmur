@@ -71,10 +71,9 @@ fn confirm(f: &mut Frame, app: &mut App, area: Rect) {
     let lines: Vec<Line> = body_lines.into_iter().map(Line::from).collect();
     f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), inner.height));
     let by = inner.bottom().saturating_sub(2);
-    let total: u16 = buttons.iter().map(|b| width(b) + 5).sum::<u16>();
+    let total: u16 = buttons.iter().map(|(k, b)| width(k) + width(b) + 4).sum::<u16>();
     let mut bx = inner.right().saturating_sub(total + 1);
-    for (i, b) in buttons.iter().enumerate() {
-        let key = &b[..1];
+    for (i, (key, b)) in buttons.iter().enumerate() {
         let kind = if i == selected { Btn::Selected } else { Btn::Normal };
         bx += button(f, app, bx, by, key, b, Action::ModalButton(i), kind) + 1;
     }

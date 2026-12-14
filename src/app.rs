@@ -101,7 +101,8 @@ pub enum ConfirmKind {
 pub struct Confirm {
     pub title: String,
     pub body: String,
-    pub buttons: Vec<&'static str>,
+    /// (hotkey, label). A one-character hotkey is matched case-insensitively; "Esc" cancels.
+    pub buttons: Vec<(&'static str, &'static str)>,
     pub selected: usize,
     pub kind: ConfirmKind,
 }
@@ -757,7 +758,7 @@ impl App {
             self.modal = Some(Modal::Confirm(Confirm {
                 title: "Clear transcript?".into(),
                 body: "The current transcript hasn't been saved. Clearing it can't be undone.".into(),
-                buttons: vec!["Clear", "Cancel"],
+                buttons: vec![("c", "Clear"), ("Esc", "Cancel")],
                 selected: 1,
                 kind: ConfirmKind::Clear,
             }));
@@ -783,7 +784,7 @@ impl App {
             self.modal = Some(Modal::Confirm(Confirm {
                 title: "Save before quitting?".into(),
                 body: format!("Your transcript ({} words) hasn't been saved.", fmt_num(words)),
-                buttons: vec!["Save", "Discard", "Cancel"],
+                buttons: vec![("s", "Save"), ("d", "Discard"), ("Esc", "Cancel")],
                 selected: 0,
                 kind: ConfirmKind::Quit,
             }));
@@ -1477,7 +1478,7 @@ impl App {
                     }
                     KeyCode::Char(ch) => {
                         let ch = ch.to_ascii_lowercase();
-                        if let Some(i) = c.buttons.iter().position(|b| b.to_ascii_lowercase().starts_with(ch)) {
+                        if let Some(i) = c.buttons.iter().position(|(key, _)| key.len() == 1 && key.eq_ignore_ascii_case(&ch.to_string())) {
                             self.confirm_button(i);
                         }
                     }
@@ -1534,7 +1535,7 @@ impl App {
 
     fn confirm_button(&mut self, i: usize) {
         let Some(Modal::Confirm(c)) = self.modal.take() else { return };
-        match (c.kind, c.buttons.get(i).copied()) {
+        match (c.kind, c.buttons.get(i).map(|(_, label)| *label)) {
             (ConfirmKind::Quit, Some("Save")) => self.open_save(true),
             (ConfirmKind::Quit, Some("Discard")) => self.quit = true,
             (ConfirmKind::Clear, Some("Clear")) => self.clear(),

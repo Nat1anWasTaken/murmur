@@ -1,5 +1,6 @@
 //! Speech-to-text providers.
 
+pub mod alibaba;
 pub mod assemblyai;
 pub mod azure;
 pub mod cartesia;
@@ -9,7 +10,9 @@ pub mod demo;
 pub mod elevenlabs;
 pub mod gladia;
 pub mod google;
+pub mod inworld;
 pub mod languages;
+pub mod meta;
 pub mod mistral;
 pub mod openai;
 pub mod openai_compat;
@@ -151,6 +154,9 @@ pub fn registry(demo: bool) -> Vec<Arc<dyn Provider>> {
         Arc::new(xai::Xai),
         Arc::new(mistral::Mistral),
         Arc::new(cartesia::Cartesia),
+        Arc::new(inworld::Inworld),
+        Arc::new(meta::Meta),
+        Arc::new(alibaba::Alibaba),
         Arc::new(openai::OpenAi),
         Arc::new(openrouter::OpenRouter),
         Arc::new(google::Gemini),

@@ -1,0 +1,248 @@
+//! Microphone capture: any input device, downmixed to mono, resampled to the
+//! provider's rate and delivered as ~50 ms PCM16 chunks.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result, anyhow};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use tokio::sync::mpsc;
+
+/// Input level (RMS, 0..1) stored as f32 bits for the UI meter.
+#[derive(Clone, Default)]
+pub struct Level(Arc<AtomicU32>);
+
+impl Level {
+    pub fn set(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names: Vec<String> = host.input_devices().map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default();
+    names.dedup();
+    names
+}
+
+pub fn default_input_name() -> Option<String> {
+    cpal::default_host().default_input_device().map(|d| d.to_string())
+}
+
+pub struct Capture {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+    pub device: String,
+}
+
+impl Capture {
+    /// Start capturing. `device` is a name from `list_input_devices`, or
+    /// empty for the system default.
+    pub fn start(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String>>();
+        let device = device.to_string();
+        // cpal streams aren't Send on every platform, so the stream lives on its own thread.
+        let thread = std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || {
+                let stream = match open(&device, rate, tx, level.clone()) {
+                    Ok((s, name)) => {
+                        let _ = ready_tx.send(Ok(name));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = stop_rx.recv();
+                drop(stream);
+                level.set(0.0);
+            })?;
+        let name = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
+        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name })
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn open(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+    let host = cpal::default_host();
+    let dev = if device.is_empty() {
+        host.default_input_device().context("no input device found")?
+    } else {
+        match host.input_devices()?.find(|d| d.to_string() == device) {
+            Some(d) => d,
+            None => host.default_input_device().context("no input device found")?,
+        }
+    };
+    let name = dev.to_string();
+    let cfg = dev.default_input_config().with_context(|| format!("can't read the format of \"{name}\""))?;
+    let format = cfg.sample_format();
+    let config: cpal::StreamConfig = cfg.config();
+    tracing::info!("capture from {name}: {config:?} {format:?} -> {rate} Hz");
+    let stream = match format {
+        SampleFormat::F32 => build::<f32>(&dev, config, rate, tx, level),
+        SampleFormat::I16 => build::<i16>(&dev, config, rate, tx, level),
+        SampleFormat::I32 => build::<i32>(&dev, config, rate, tx, level),
+        SampleFormat::U16 => build::<u16>(&dev, config, rate, tx, level),
+        SampleFormat::F64 => build::<f64>(&dev, config, rate, tx, level),
+        SampleFormat::I8 => build::<i8>(&dev, config, rate, tx, level),
+        SampleFormat::U8 => build::<u8>(&dev, config, rate, tx, level),
+        other => Err(anyhow!("unsupported sample format {other:?}")),
+    }
+    .with_context(|| format!("can't open \"{name}\" (on macOS, allow microphone access for your terminal app)"))?;
+    stream.play().with_context(|| format!("can't start \"{name}\""))?;
+    Ok((stream, name))
+}
+
+fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels.max(1) as usize;
+    let mut rs = Resampler::new(config.sample_rate, rate);
+    let chunk = (rate / 20) as usize;
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut out: Vec<f32> = Vec::with_capacity(4096);
+    let mut pending: Vec<i16> = Vec::with_capacity(chunk * 2);
+    let stream = dev.build_input_stream::<T, _, _>(
+        config,
+        move |data: &[T], _| {
+            mono.clear();
+            for frame in data.chunks(channels) {
+                let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
+                mono.push(sum / channels as f32);
+            }
+            out.clear();
+            rs.process(&mono, &mut out);
+            for &s in &out {
+                pending.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+                if pending.len() >= chunk {
+                    let sq: f32 = pending.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum();
+                    level.set((sq / pending.len() as f32).sqrt());
+                    // Never block the audio thread; drop audio if the network falls far behind.
+                    let _ = tx.try_send(std::mem::replace(&mut pending, Vec::with_capacity(chunk * 2)));
+                }
+            }
+        },
+        |e| tracing::error!("audio stream error: {e}"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+/// Streaming resampler: windowed-sinc low-pass then linear interpolation.
+/// Plenty for speech recognition.
+pub struct Resampler {
+    step: f64,
+    pos: f64,
+    taps: Vec<f32>,
+    hist: Vec<f32>,
+    hist_i: usize,
+    buf: Vec<f32>,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        let step = from as f64 / to as f64;
+        let taps = if from > to { lowpass(0.45 / step, 63) } else { vec![1.0] };
+        let n = taps.len();
+        Self { step, pos: 0.0, taps, hist: vec![0.0; n], hist_i: 0, buf: Vec::with_capacity(8192) }
+    }
+
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let n = self.taps.len();
+        for &x in input {
+            if n == 1 {
+                self.buf.push(x);
+                continue;
+            }
+            self.hist[self.hist_i] = x;
+            let mut acc = 0.0;
+            for (k, t) in self.taps.iter().enumerate() {
+                acc += t * self.hist[(self.hist_i + n - k) % n];
+            }
+            self.hist_i = (self.hist_i + 1) % n;
+            self.buf.push(acc);
+        }
+        while self.pos + 1.0 < self.buf.len() as f64 {
+            let i = self.pos as usize;
+            let f = (self.pos - i as f64) as f32;
+            out.push(self.buf[i] * (1.0 - f) + self.buf[i + 1] * f);
+            self.pos += self.step;
+        }
+        let consumed = (self.pos as usize).min(self.buf.len());
+        self.buf.drain(..consumed);
+        self.pos -= consumed as f64;
+    }
+}
+
+/// Blackman-windowed sinc low-pass; `fc` is the cutoff in cycles/sample.
+fn lowpass(fc: f64, n: usize) -> Vec<f32> {
+    let m = (n - 1) as f64;
+    let mut h: Vec<f64> = (0..n)
+        .map(|i| {
+            let x = i as f64 - m / 2.0;
+            let sinc = if x == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x) };
+            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / m).cos() + 0.08 * (4.0 * std::f64::consts::PI * i as f64 / m).cos();
+            sinc * w
+        })
+        .collect();
+    let sum: f64 = h.iter().sum();
+    for x in &mut h {
+        *x /= sum;
+    }
+    h.into_iter().map(|x| x as f32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_lengths() {
+        for (from, to) in [(48_000, 16_000), (44_100, 16_000), (16_000, 24_000), (16_000, 16_000), (48_000, 24_000)] {
+            let mut r = Resampler::new(from, to);
+            let mut out = vec![];
+            for _ in 0..100 {
+                r.process(&vec![0.25; from as usize / 100], &mut out);
+            }
+            let expect = to as f64;
+            assert!((out.len() as f64 - expect).abs() < expect * 0.01, "{from}->{to}: {}", out.len());
+            // DC passes through the low-pass unchanged.
+            assert!((out[out.len() / 2] - 0.25).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn lowpass_attenuates_high_tones() {
+        let mut r = Resampler::new(48_000, 16_000);
+        let tone: Vec<f32> = (0..48_000).map(|i| (2.0 * std::f32::consts::PI * 15_000.0 * i as f32 / 48_000.0).sin()).collect();
+        let mut out = vec![];
+        r.process(&tone, &mut out);
+        let rms = (out[200..].iter().map(|x| x * x).sum::<f32>() / (out.len() - 200) as f32).sqrt();
+        assert!(rms < 0.05, "rms {rms}");
+    }
+
+    #[test]
+    fn sample_conversion() {
+        assert_eq!(f32::from_sample(0i16), 0.0);
+        let _ = i16::EQUILIBRIUM;
+    }
+}

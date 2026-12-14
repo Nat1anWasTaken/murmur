@@ -114,15 +114,7 @@ pub struct EventSink {
 
 impl EventSink {
     pub fn new(tx: EventTx, session: u64, base: f64, rate: u32) -> Self {
-        Self {
-            tx,
-            session,
-            base,
-            rate,
-            offset: Mutex::new(base),
-            connected: AtomicBool::new(false),
-            samples: AtomicU64::new(0),
-        }
+        Self { tx, session, base, rate, offset: Mutex::new(base), connected: AtomicBool::new(false), samples: AtomicU64::new(0) }
     }
 
     fn send(&self, e: ProviderEvent) {

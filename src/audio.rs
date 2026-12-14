@@ -49,23 +49,21 @@ impl Capture {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String>>();
         let device = device.to_string();
         // cpal streams aren't Send on every platform, so the stream lives on its own thread.
-        let thread = std::thread::Builder::new()
-            .name("audio".into())
-            .spawn(move || {
-                let stream = match open(&device, rate, tx, level.clone()) {
-                    Ok((s, name)) => {
-                        let _ = ready_tx.send(Ok(name));
-                        s
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let _ = stop_rx.recv();
-                drop(stream);
-                level.set(0.0);
-            })?;
+        let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
+            let stream = match open(&device, rate, tx, level.clone()) {
+                Ok((s, name)) => {
+                    let _ = ready_tx.send(Ok(name));
+                    s
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = stop_rx.recv();
+            drop(stream);
+            level.set(0.0);
+        })?;
         let name = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
         Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name })
     }

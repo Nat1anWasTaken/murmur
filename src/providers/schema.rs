@@ -26,11 +26,28 @@ impl Choice {
 #[derive(Debug, Clone)]
 pub enum Kind {
     /// An API key. `env` names the environment variable used as a fallback.
-    Secret { env: &'static str },
-    Text { default: &'static str, placeholder: &'static str },
-    Bool { default: bool },
-    Int { default: i64, min: i64, max: i64, step: i64 },
-    Float { default: f64, min: f64, max: f64, step: f64 },
+    Secret {
+        env: &'static str,
+    },
+    Text {
+        default: &'static str,
+        placeholder: &'static str,
+    },
+    Bool {
+        default: bool,
+    },
+    Int {
+        default: i64,
+        min: i64,
+        max: i64,
+        step: i64,
+    },
+    Float {
+        default: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+    },
     Select {
         default: &'static str,
         options: Vec<Choice>,
@@ -40,7 +57,9 @@ pub enum Kind {
         dynamic: Option<&'static str>,
     },
     /// A list of strings, edited as comma-separated text.
-    Tags { placeholder: &'static str },
+    Tags {
+        placeholder: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -119,25 +138,12 @@ pub fn get_float(t: &Table, key: &str) -> f64 {
 pub fn get_list(t: &Table, key: &str) -> Vec<String> {
     t.get(key)
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
         .unwrap_or_default()
 }
 
 pub fn parse_tags(text: &str) -> Value {
-    Value::Array(
-        text.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| Value::String(s.into()))
-            .collect(),
-    )
+    Value::Array(text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::String(s.into())).collect())
 }
 
 /// Human-readable value of a field, without masking.
@@ -147,7 +153,13 @@ pub fn display_value(f: &Field, t: &Table) -> String {
         Kind::Bool { .. } => if get_bool(t, f.key) { "On" } else { "Off" }.into(),
         Kind::Int { .. } => get_int(t, f.key).to_string(),
         Kind::Float { step, .. } => {
-            let digits = if *step >= 1.0 { 0 } else if *step >= 0.1 { 1 } else { 2 };
+            let digits = if *step >= 1.0 {
+                0
+            } else if *step >= 0.1 {
+                1
+            } else {
+                2
+            };
             format!("{:.*}", digits, get_float(t, f.key))
         }
         Kind::Select { options, .. } => {

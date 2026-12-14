@@ -233,7 +233,13 @@ pub fn ctrl_c(k: &KeyEvent) -> bool {
 }
 
 impl App {
-    pub fn new(cfg: Config, providers: Vec<Arc<dyn Provider>>, demo: bool, events: mpsc::UnboundedSender<AppEvent>, provider_tx: providers::EventTx) -> Self {
+    pub fn new(
+        cfg: Config,
+        providers: Vec<Arc<dyn Provider>>,
+        demo: bool,
+        events: mpsc::UnboundedSender<AppEvent>,
+        provider_tx: providers::EventTx,
+    ) -> Self {
         Self {
             cfg,
             providers,
@@ -417,10 +423,11 @@ impl App {
         let now = Instant::now();
         self.toasts.retain(|t| now.duration_since(t.at) < Duration::from_secs(if t.error { 8 } else { 4 }));
         if let Some(s) = &self.session
-            && s.stop_at.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) {
-                s.task.abort();
-                self.session_ended();
-            }
+            && s.stop_at.is_some_and(|t| t.elapsed() > Duration::from_secs(12))
+        {
+            s.task.abort();
+            self.session_ended();
+        }
     }
 
     pub fn on_app_event(&mut self, ev: AppEvent) {
@@ -851,9 +858,10 @@ impl App {
         self.settings = Some(SettingsState { tab: tab.unwrap_or(0), ..Default::default() });
         // Start typing the key right away.
         if let Some(Item::Field(f)) = self.items(tab.unwrap_or(0)).first()
-            && matches!(f.kind, Kind::Secret { .. }) {
-                self.begin_edit(0);
-            }
+            && matches!(f.kind, Kind::Secret { .. })
+        {
+            self.begin_edit(0);
+        }
     }
 
     pub fn set_value(&mut self, scope: &Scope, key: &str, v: toml::Value) {
@@ -916,7 +924,9 @@ impl App {
         let v: Result<toml::Value, String> = match &f.kind {
             Kind::Secret { .. } | Kind::Text { .. } | Kind::Select { .. } => Ok(raw.into()),
             Kind::Tags { .. } => Ok(schema::parse_tags(&raw)),
-            Kind::Int { min, max, .. } => raw.parse::<i64>().map(|n| n.clamp(*min, *max).into()).map_err(|_| format!("\"{raw}\" isn't a whole number")),
+            Kind::Int { min, max, .. } => {
+                raw.parse::<i64>().map(|n| n.clamp(*min, *max).into()).map_err(|_| format!("\"{raw}\" isn't a whole number"))
+            }
             Kind::Float { min, max, .. } => raw.parse::<f64>().map(|n| n.clamp(*min, *max).into()).map_err(|_| format!("\"{raw}\" isn't a number")),
             Kind::Bool { .. } => return,
         };
@@ -1051,9 +1061,10 @@ impl App {
                     } else if let Some((_, Item::Field(f))) = self.settings_focus_item() {
                         // Pasting onto a text field starts editing it with the pasted text.
                         if matches!(f.kind, Kind::Secret { .. } | Kind::Text { .. } | Kind::Tags { .. })
-                            && let Some(st) = &mut self.settings {
-                                st.editing = Some(TextInput::new(s.trim()));
-                            }
+                            && let Some(st) = &mut self.settings
+                        {
+                            st.editing = Some(TextInput::new(s.trim()));
+                        }
                     }
                 }
             }
@@ -1254,7 +1265,9 @@ impl App {
 
     fn picker_refresh(&mut self) {
         let target = match &self.modal {
-            Some(Modal::Picker(Picker { kind: PickerKind::Field { scope, source: Some(src), .. }, refreshable: true, .. })) => Some((scope.clone(), *src)),
+            Some(Modal::Picker(Picker { kind: PickerKind::Field { scope, source: Some(src), .. }, refreshable: true, .. })) => {
+                Some((scope.clone(), *src))
+            }
             _ => None,
         };
         if let Some((scope, src)) = target {
@@ -1318,9 +1331,10 @@ impl App {
                             self.modal = None;
                         } else if self.modal.is_none()
                             && let Some(st) = &mut self.settings
-                                && st.editing.is_some() {
-                                    self.commit_edit();
-                                }
+                            && st.editing.is_some()
+                        {
+                            self.commit_edit();
+                        }
                     }
                 }
             }

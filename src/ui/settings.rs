@@ -45,13 +45,23 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
         let row = Rect::new(r.x, y, r.width, 1);
         let selected = i == tab;
         let hover = is_hover(app, row);
-        let bg = if selected { FOCUS } else if hover { Color::Indexed(235) } else { Color::Reset };
+        let bg = if selected {
+            FOCUS
+        } else if hover {
+            Color::Indexed(235)
+        } else {
+            Color::Reset
+        };
         let name = t.as_ref().map(|p| p.name()).unwrap_or("General");
         let mut spans = vec![
             Span::styled(if selected { "▌ " } else { "  " }, Style::new().fg(ACCENT).bg(bg)),
             Span::styled(
                 format!("{name:<12}"),
-                Style::new().bg(bg).fg(if selected { Color::White } else { Color::Gray }).add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                Style::new().bg(bg).fg(if selected { Color::White } else { Color::Gray }).add_modifier(if selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
             ),
         ];
         if let Some(p) = t {
@@ -68,8 +78,18 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
     }
     let legend_y = r.bottom().saturating_sub(2);
     if legend_y > r.y + 1 + tabs.len() as u16 * 2 {
-        f.buffer_mut().set_line(r.x + 2, legend_y, &Line::from(vec![Span::styled("● ", Style::new().fg(OK)), Span::styled("in use", Style::new().fg(DIM))]), r.width);
-        f.buffer_mut().set_line(r.x + 2, legend_y + 1, &Line::from(vec![Span::styled("· ", Style::new().fg(DIM)), Span::styled("no API key", Style::new().fg(DIM))]), r.width);
+        f.buffer_mut().set_line(
+            r.x + 2,
+            legend_y,
+            &Line::from(vec![Span::styled("● ", Style::new().fg(OK)), Span::styled("in use", Style::new().fg(DIM))]),
+            r.width,
+        );
+        f.buffer_mut().set_line(
+            r.x + 2,
+            legend_y + 1,
+            &Line::from(vec![Span::styled("· ", Style::new().fg(DIM)), Span::styled("no API key", Style::new().fg(DIM))]),
+            r.width,
+        );
     }
 }
 
@@ -92,7 +112,10 @@ fn value_spans(app: &App, f: &Field, scope: &Scope, reveal: bool) -> Vec<Span<'s
                 if env_set {
                     vec![Span::styled("using ", Style::new().fg(DIM)), Span::styled(format!("${env}"), Style::new().fg(OK))]
                 } else {
-                    vec![Span::styled("not set", Style::new().fg(WARN)), Span::styled(format!("  · paste a key, or set ${env}"), Style::new().fg(DIM))]
+                    vec![
+                        Span::styled("not set", Style::new().fg(WARN)),
+                        Span::styled(format!("  · paste a key, or set ${env}"), Style::new().fg(DIM)),
+                    ]
                 }
             } else {
                 vec![Span::styled(masked(v.trim(), reveal), Style::new().fg(Color::White))]
@@ -100,7 +123,11 @@ fn value_spans(app: &App, f: &Field, scope: &Scope, reveal: bool) -> Vec<Span<'s
         }
         Kind::Text { placeholder, .. } | Kind::Tags { placeholder } => {
             let v = display_value(f, &t);
-            if v.is_empty() { vec![Span::styled(placeholder.to_string(), Style::new().fg(DIM))] } else { vec![Span::styled(v, Style::new().fg(Color::White))] }
+            if v.is_empty() {
+                vec![Span::styled(placeholder.to_string(), Style::new().fg(DIM))]
+            } else {
+                vec![Span::styled(v, Style::new().fg(Color::White))]
+            }
         }
         Kind::Bool { .. } => {
             if get_bool(&t, f.key) {
@@ -157,15 +184,17 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
     };
     let mut tl = vec![Span::styled(title, Style::new().fg(Color::White).add_modifier(Modifier::BOLD))];
     if let Scope::Provider(id) = &scope
-        && *id == app.cfg.provider_id() {
-            tl.push(Span::styled("  ● in use", Style::new().fg(OK)));
-        }
+        && *id == app.cfg.provider_id()
+    {
+        tl.push(Span::styled("  ● in use", Style::new().fg(OK)));
+    }
     f.buffer_mut().set_line(x, y, &Line::from(tl), r.width.saturating_sub(2));
     f.buffer_mut().set_line(x, y + 1, &Line::from(Span::styled(sub, Style::new().fg(DIM))), r.width.saturating_sub(2));
     y += 3;
 
     let help_h = 3u16;
-    let fields: Vec<(usize, Field)> = items.iter().enumerate().filter_map(|(i, it)| if let Item::Field(f) = it { Some((i, f.clone())) } else { None }).collect();
+    let fields: Vec<(usize, Field)> =
+        items.iter().enumerate().filter_map(|(i, it)| if let Item::Field(f) = it { Some((i, f.clone())) } else { None }).collect();
     let has_buttons = items.iter().any(|i| matches!(i, Item::TestKey));
     let rows_avail = r.bottom().saturating_sub(y + help_h + 3 + if has_buttons { 2 } else { 0 }) as usize;
     // Scroll the field list to keep the focused row visible.
@@ -189,7 +218,13 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
         let row_rect = Rect::new(r.x, y, r.width, 1);
         let is_focus = *i == focus;
         let hover = is_hover(app, row_rect);
-        let bg = if is_focus { FOCUS } else if hover { Color::Indexed(235) } else { Color::Reset };
+        let bg = if is_focus {
+            FOCUS
+        } else if hover {
+            Color::Indexed(235)
+        } else {
+            Color::Reset
+        };
         f.buffer_mut().set_style(row_rect, Style::new().bg(bg));
         let marker = if is_focus { "▸ " } else { "  " };
         let label = Line::from(vec![
@@ -272,7 +307,8 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
     };
     let hy = r.bottom().saturating_sub(help_h);
     f.buffer_mut().set_string(r.x, hy, "─".repeat(r.width as usize), Style::new().fg(Color::Indexed(238)));
-    let lines: Vec<Line> = wrap(&[(&help, Style::new().fg(Color::Gray))], r.width.saturating_sub(2) as usize).into_iter().take(2).map(Line::from).collect();
+    let lines: Vec<Line> =
+        wrap(&[(&help, Style::new().fg(Color::Gray))], r.width.saturating_sub(2) as usize).into_iter().take(2).map(Line::from).collect();
     f.render_widget(Paragraph::new(lines), Rect::new(x, hy + 1, r.width.saturating_sub(2), 2));
 }
 

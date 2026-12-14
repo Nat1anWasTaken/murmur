@@ -106,9 +106,7 @@ impl Provider for Speechmatics {
                 "Words and names to recognize better, comma separated.",
                 Kind::Tags { placeholder: "e.g. Kubernetes, Nathan" },
             ),
-            Field::new("enable_entities", "Format entities", "Write numbers, dates and amounts in written form.", Kind::Bool {
-                default: true,
-            }),
+            Field::new("enable_entities", "Format entities", "Write numbers, dates and amounts in written form.", Kind::Bool { default: true }),
         ]);
         f
     }

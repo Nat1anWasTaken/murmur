@@ -164,9 +164,11 @@ fn join(acc: &mut String, next: &str) {
         return;
     }
     if let (Some(a), Some(b)) = (acc.chars().last(), next.chars().next())
-        && !(is_cjk(a) && is_cjk(b)) && !a.is_whitespace() {
-            acc.push(' ');
-        }
+        && !(is_cjk(a) && is_cjk(b))
+        && !a.is_whitespace()
+    {
+        acc.push(' ');
+    }
     acc.push_str(next);
 }
 

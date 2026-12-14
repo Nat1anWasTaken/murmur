@@ -67,6 +67,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  system-audio:
+    name: System audio (${{ matrix.os }})
+    # No macOS: hosted VMs have no output-only device a process tap accepts
+    # (the built-in one fails with "Unknown property", and virtual loopback
+    # drivers are also inputs, which murmur refuses). Tested on real Macs.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      # A virtual sound card: PulseAudio's null sink or VB-CABLE.
+      - uses: LABSN/sound-ci-helpers@v1
+      - name: Unmute the output
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Install-Module AudioDeviceCmdlets -Force -Scope CurrentUser
+          Get-AudioDevice -List | Format-Table -AutoSize Index, Default, Type, Name
+          "Before: volume $(Get-AudioDevice -PlaybackVolume), muted $(Get-AudioDevice -PlaybackMute)"
+          Set-AudioDevice -PlaybackMute $false
+          Set-AudioDevice -PlaybackVolume 100
+          "After: volume $(Get-AudioDevice -PlaybackVolume), muted $(Get-AudioDevice -PlaybackMute)"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked system_audio -- --ignored --nocapture
+        env:
+          # VB-CABLE passes no sound on hosted runners (even cable in to cable
+          # out is silent), so Windows checks only that loopback delivers audio.
+          MUR_TEST_SILENT_OUTPUT: ${{ runner.os == 'Windows' && '1' || '' }}
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest

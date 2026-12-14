@@ -1,5 +1,10 @@
-//! Microphone capture: any input device, downmixed to mono, resampled to the
-//! provider's rate and delivered as ~50 ms PCM16 chunks.
+//! Audio capture: any input device, or the system's output ("what's
+//! playing"), downmixed to mono, resampled to the provider's rate and
+//! delivered as ~50 ms PCM16 chunks.
+//!
+//! System audio uses each platform's native loopback through cpal: a Core
+//! Audio process tap on macOS 14.6+, WASAPI loopback on Windows, and the
+//! default sink's monitor source on Linux (PulseAudio or PipeWire).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,6 +29,12 @@ impl Level {
     }
 }
 
+/// The `device` setting that records the system's output instead of a microphone.
+pub const SYSTEM_AUDIO: &str = "@system";
+
+/// What the device picker shows for [`SYSTEM_AUDIO`].
+pub const SYSTEM_AUDIO_LABEL: &str = "System audio (what's playing)";
+
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
     let mut names: Vec<String> = host.input_devices().map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default();
@@ -39,14 +50,17 @@ pub struct Capture {
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     pub device: String,
+    /// The requested device wasn't found, so the default one is recording.
+    pub fell_back: bool,
 }
 
 impl Capture {
-    /// Start capturing. `device` is a name from `list_input_devices`, or
-    /// empty for the system default.
+    /// Start capturing. `device` is a name from `list_input_devices`,
+    /// [`SYSTEM_AUDIO`], or empty for the system default.
     pub fn start(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String>>();
+        let wanted = device;
         let device = device.to_string();
         // cpal streams aren't Send on every platform, so the stream lives on its own thread.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
@@ -65,7 +79,8 @@ impl Capture {
             level.set(0.0);
         })?;
         let name = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
-        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name })
+        let fell_back = !wanted.is_empty() && wanted != SYSTEM_AUDIO && name != wanted;
+        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name, fell_back })
     }
 }
 
@@ -80,6 +95,9 @@ impl Drop for Capture {
 
 fn open(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
     let host = cpal::default_host();
+    if device == SYSTEM_AUDIO {
+        return open_system(&host, rate, tx, level);
+    }
     let dev = if device.is_empty() {
         host.default_input_device().context("no input device found")?
     } else {
@@ -90,22 +108,79 @@ fn open(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Re
     };
     let name = dev.to_string();
     let cfg = dev.default_input_config().with_context(|| format!("can't read the format of \"{name}\""))?;
+    let stream = start(&dev, &name, cfg, rate, tx, level)
+        .with_context(|| format!("can't open \"{name}\" (on macOS, allow microphone access for your terminal app)"))?;
+    Ok((stream, name))
+}
+
+/// Open a loopback capture of the default output device.
+#[cfg(not(target_os = "linux"))]
+fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+    // On macOS and Windows, cpal turns an input stream on an output device
+    // into a loopback capture (a process tap or WASAPI loopback).
+    let dev = host.default_output_device().context("no output device to record from")?;
+    // cpal 0.18 records a device's own input when it has one, so a headset
+    // that is both speaker and mic would record the mic, not what's playing.
+    #[cfg(target_os = "macos")]
+    if dev.supported_input_configs().is_ok_and(|mut c| c.next().is_some()) {
+        anyhow::bail!(
+            "can't record system audio from \"{dev}\": it is also a microphone, so it would record that instead. Switch the output to another device"
+        );
+    }
+    let name = format!("System audio ({dev})");
+    let cfg = dev.default_output_config().with_context(|| format!("can't read the format of \"{dev}\""))?;
+    let hint = if cfg!(target_os = "macos") {
+        " (needs macOS 14.6 or later; allow system audio recording for your terminal app in Privacy & Security)"
+    } else {
+        ""
+    };
+    let stream = start(&dev, &name, cfg, rate, tx, level).with_context(|| format!("can't record system audio{hint}"))?;
+    Ok((stream, name))
+}
+
+/// Open the monitor source of the default sink.
+#[cfg(target_os = "linux")]
+fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+    let unsupported = || anyhow!("can't record system audio: it needs PulseAudio or PipeWire (with pipewire-pulse)");
+    if host.id() != cpal::HostId::PulseAudio {
+        return Err(unsupported());
+    }
+    let sink = host.default_output_device().context("no output device to record from")?;
+    // Every PulseAudio sink has a source named "<sink>.monitor" carrying what it plays.
+    let monitor = format!("{}.monitor", sink.id()?.id());
+    let dev =
+        host.input_devices()?.find(|d| d.id().is_ok_and(|id| id.id() == monitor)).with_context(|| format!("can't find the monitor of \"{sink}\""))?;
+    let name = format!("System audio ({sink})");
+    let cfg = dev.default_input_config().with_context(|| format!("can't read the format of \"{dev}\""))?;
+    let stream = start(&dev, &name, cfg, rate, tx, level).context("can't record system audio")?;
+    Ok((stream, name))
+}
+
+fn start(
+    dev: &cpal::Device,
+    name: &str,
+    cfg: cpal::SupportedStreamConfig,
+    rate: u32,
+    tx: mpsc::Sender<Vec<i16>>,
+    level: Level,
+) -> Result<cpal::Stream> {
     let format = cfg.sample_format();
     let config: cpal::StreamConfig = cfg.config();
     tracing::info!("capture from {name}: {config:?} {format:?} -> {rate} Hz");
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&dev, config, rate, tx, level),
-        SampleFormat::I16 => build::<i16>(&dev, config, rate, tx, level),
-        SampleFormat::I32 => build::<i32>(&dev, config, rate, tx, level),
-        SampleFormat::U16 => build::<u16>(&dev, config, rate, tx, level),
-        SampleFormat::F64 => build::<f64>(&dev, config, rate, tx, level),
-        SampleFormat::I8 => build::<i8>(&dev, config, rate, tx, level),
-        SampleFormat::U8 => build::<u8>(&dev, config, rate, tx, level),
+        SampleFormat::F32 => build::<f32>(dev, config, rate, tx, level),
+        SampleFormat::I16 => build::<i16>(dev, config, rate, tx, level),
+        SampleFormat::I32 => build::<i32>(dev, config, rate, tx, level),
+        SampleFormat::U16 => build::<u16>(dev, config, rate, tx, level),
+        SampleFormat::F64 => build::<f64>(dev, config, rate, tx, level),
+        SampleFormat::I8 => build::<i8>(dev, config, rate, tx, level),
+        SampleFormat::U8 => build::<u8>(dev, config, rate, tx, level),
+        SampleFormat::I24 => build::<cpal::I24>(dev, config, rate, tx, level),
+        SampleFormat::U24 => build::<cpal::U24>(dev, config, rate, tx, level),
         other => Err(anyhow!("unsupported sample format {other:?}")),
-    }
-    .with_context(|| format!("can't open \"{name}\" (on macOS, allow microphone access for your terminal app)"))?;
+    }?;
     stream.play().with_context(|| format!("can't start \"{name}\""))?;
-    Ok((stream, name))
+    Ok(stream)
 }
 
 fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<cpal::Stream>
@@ -238,9 +313,72 @@ mod tests {
         assert!(rms < 0.05, "rms {rms}");
     }
 
+    /// Plays a tone on the default output and checks that system audio
+    /// capture hears it. Needs a sound card (CI installs a virtual one) and,
+    /// on macOS, permission to record system audio:
+    /// `cargo test system_audio -- --ignored`.
+    #[test]
+    #[ignore = "needs an audio output device"]
+    fn system_audio_hears_playback() {
+        use std::time::{Duration, Instant};
+
+        let host = cpal::default_host();
+        let out = host.default_output_device().expect("no output device");
+        let cfg = out.default_output_config().expect("output config");
+        let config: cpal::StreamConfig = cfg.config();
+        let (sr, ch) = (config.sample_rate as f32, config.channels as usize);
+        eprintln!("playing on {out}: {config:?}");
+        let played = Arc::new(AtomicU32::new(0));
+        let frames = played.clone();
+        let mut t = 0f32;
+        let tone = out
+            .build_output_stream::<f32, _, _>(
+                config,
+                move |data: &mut [f32], _| {
+                    frames.fetch_add((data.len() / ch) as u32, Ordering::Relaxed);
+                    for frame in data.chunks_mut(ch) {
+                        let v = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t / sr).sin();
+                        frame.fill(v);
+                        t += 1.0;
+                    }
+                },
+                // Virtual devices on CI report the odd underrun; it's harmless here.
+                |e| eprintln!("playback error: {e}"),
+                None,
+            )
+            .expect("play tone");
+        tone.play().unwrap();
+
+        let (tx, mut rx) = mpsc::channel(1024);
+        let cap = Capture::start(SYSTEM_AUDIO, 16_000, tx, Level::default()).expect("start system audio capture");
+        eprintln!("capturing from {}", cap.device);
+        let (mut peak, mut samples) = (0f32, 0usize);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            while let Ok(chunk) = rx.try_recv() {
+                samples += chunk.len();
+                let sq: f32 = chunk.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum();
+                peak = peak.max((sq / chunk.len() as f32).sqrt());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(cap);
+        drop(tone);
+        eprintln!("played {} frames, captured {samples} samples, peak RMS {peak}", played.load(Ordering::Relaxed));
+        assert!(samples > 16_000, "too little audio: {samples} samples");
+        // VB-CABLE on hosted Windows runners renders silence, so CI there can
+        // only check that the loopback stream runs.
+        if !std::env::var("MUR_TEST_SILENT_OUTPUT").is_ok_and(|v| v == "1") {
+            assert!(peak > 0.05, "capture is silent: peak RMS {peak}");
+        }
+    }
+
     #[test]
     fn sample_conversion() {
         assert_eq!(f32::from_sample(0i16), 0.0);
         let _ = i16::EQUILIBRIUM;
+        // 24-bit samples (PulseAudio monitors can use them) scale to full range.
+        assert!((f32::from_sample(cpal::I24::new(8_388_607).unwrap()) - 1.0).abs() < 1e-3);
+        assert!((f32::from_sample(cpal::U24::new(0).unwrap()) + 1.0).abs() < 1e-3);
     }
 }

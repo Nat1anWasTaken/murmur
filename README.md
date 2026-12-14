@@ -68,7 +68,7 @@ Everything is clickable: header chips, footer buttons, settings rows and dialog 
 |---|---|
 | Space / Enter | Start or stop. Starting again keeps adding to the same transcript. |
 | c | Copy the transcript |
-| s | Save to a file (`.md` for Markdown, anything else is plain text) |
+| s | Save to a file (`.md` for Markdown, anything else is plain text). With auto save on, this picks a different file to keep saving to. |
 | x | Clear |
 | r | Rename a speaker (or click its label) |
 | p / d | Switch provider / input device |
@@ -119,6 +119,8 @@ Tools: `get_status`, `get_transcript` (text, Markdown, or JSON with `from_segmen
 
 ## Config
 
+Auto save is on by default. When the first words arrive, the transcript gets a file in the save folder named after when recording started (`2026-12-14_1530.md`, or `2026-12-14_1530-2.md` if that name is taken). It is rewritten every few seconds while there is new text, and again when you stop, clear or quit. Stopping and starting again keeps writing to the same file; clearing starts a new one.
+
 Settings live in `~/.config/murmur/config.toml` (or `$XDG_CONFIG_HOME/murmur/config.toml`). The file is written with mode 0600 because it holds API keys. If a key is left empty, the matching environment variable is used: `DEEPGRAM_API_KEY`, `ASSEMBLYAI_API_KEY`, `SPEECHMATICS_API_KEY`, `SONIOX_API_KEY`, `ELEVENLABS_API_KEY`, `GLADIA_API_KEY`, `REVAI_ACCESS_TOKEN`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `CARTESIA_API_KEY`, `INWORLD_API_KEY`, `META_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_CLOUD_API_KEY`, `AZURE_SPEECH_KEY`, `GROQ_API_KEY`, `TOGETHER_API_KEY`, `DEEPINFRA_API_KEY`, `STT_SERVER_API_KEY`.
 
 ```toml
@@ -127,6 +129,7 @@ provider = "deepgram"
 device = ""                       # empty = system default, "@system" = system audio
 save_dir = "~/Documents/Transcripts"
 export_format = "md"
+auto_save = true                  # keep the transcript saved to save_dir as you record
 show_timestamps = true
 chinese = "off"                   # off, zh-hant, zh-tw, zh-hk, zh-hans or zh-cn
 

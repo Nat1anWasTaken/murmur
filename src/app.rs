@@ -250,6 +250,11 @@ pub struct App {
     pub mouse: Option<(u16, u16)>,
     pub option_cache: HashMap<&'static str, Vec<Choice>>,
     pub saved_path: Option<PathBuf>,
+    /// When the current transcript's first recording started; names its file.
+    started_at: Option<chrono::DateTime<chrono::Local>>,
+    last_autosave: Option<Instant>,
+    /// Set after an auto save fails, so the error shows once rather than every few seconds.
+    autosave_failed: bool,
     pub cache: Option<RenderCache>,
     pub quit: bool,
     pub tick: u64,
@@ -261,6 +266,9 @@ pub struct App {
     provider_tx: providers::EventTx,
     clipboard: Option<arboard::Clipboard>,
 }
+
+/// How often unsaved text is written to the transcript's file.
+const AUTOSAVE_EVERY: Duration = Duration::from_secs(3);
 
 pub fn ctrl_c(k: &KeyEvent) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c'))
@@ -295,6 +303,9 @@ impl App {
             mouse: None,
             option_cache: HashMap::new(),
             saved_path: None,
+            started_at: None,
+            last_autosave: None,
+            autosave_failed: false,
             cache: None,
             quit: false,
             tick: 0,
@@ -508,6 +519,9 @@ impl App {
             s.task.abort();
             self.session_ended();
         }
+        if self.last_autosave.is_none_or(|t| t.elapsed() >= AUTOSAVE_EVERY) {
+            self.autosave();
+        }
     }
 
     pub fn on_app_event(&mut self, ev: AppEvent) {
@@ -600,6 +614,9 @@ impl App {
             self.toast_err(format!("\"{}\" isn't available; recording from {}", self.cfg.device(), c.device));
         }
         self.capture_device = capture.as_ref().map(|c| c.device.clone());
+        if self.started_at.is_none() {
+            self.started_at = Some(chrono::Local::now());
+        }
         let id = self.next_session;
         self.next_session += 1;
         let base = self.elapsed().as_secs_f64().max(self.transcript.duration());
@@ -636,6 +653,7 @@ impl App {
         self.transcript.set_interim(vec![]);
         self.rec = Rec::Idle;
         self.level.set(0.0);
+        self.autosave();
         if std::mem::take(&mut self.restart_pending) {
             self.start();
         }
@@ -693,10 +711,7 @@ impl App {
             }
             return;
         }
-        let path = self.saved_path.clone().unwrap_or_else(|| {
-            let name = chrono::Local::now().format("%Y-%m-%d_%H%M").to_string();
-            self.cfg.save_dir().join(format!("{name}.{}", self.cfg.export_ext()))
-        });
+        let path = self.saved_path.clone().unwrap_or_else(|| self.new_file_in(&self.cfg.save_dir()));
         self.modal = Some(Modal::Input(InputModal {
             title: "Save transcript".into(),
             hint: "Ends in .md for Markdown, anything else saves plain text.".into(),
@@ -714,8 +729,7 @@ impl App {
             return;
         }
         if path.is_dir() {
-            let name = chrono::Local::now().format("%Y-%m-%d_%H%M").to_string();
-            path = path.join(format!("{name}.{}", self.cfg.export_ext()));
+            path = self.new_file_in(&path);
         }
         if path.exists() {
             let confirmed = matches!(&self.modal, Some(Modal::Input(m)) if m.overwrite_ok.as_ref() == Some(&path));
@@ -727,11 +741,9 @@ impl App {
                 return;
             }
         }
-        let markdown = path.extension().is_some_and(|e| e == "md" || e == "markdown");
-        let text = self.transcript.export(markdown, self.cfg.show_timestamps());
-        let res = path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&path, text));
-        match res {
+        match self.write_transcript(&path) {
             Ok(()) => {
+                self.autosave_failed = false;
                 self.modal = None;
                 self.transcript.dirty = false;
                 self.toast(format!("Saved to {}", config::tilde(&path)));
@@ -741,6 +753,58 @@ impl App {
                 }
             }
             Err(e) => self.set_input_error(&format!("Couldn't save: {e}")),
+        }
+    }
+
+    /// A file in `dir` named after when the transcript started, never one that exists.
+    fn new_file_in(&self, dir: &std::path::Path) -> PathBuf {
+        let stem = self.started_at.unwrap_or_else(chrono::Local::now).format("%Y-%m-%d_%H%M").to_string();
+        let ext = self.cfg.export_ext();
+        (1..)
+            .map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") }))
+            .find(|p| !p.exists())
+            .expect("some name is free")
+    }
+
+    /// Writes the transcript to `path`: Markdown for .md, plain text otherwise.
+    /// Goes through a temporary file, so a crash never leaves half a transcript.
+    fn write_transcript(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let markdown = path.extension().is_some_and(|e| e == "md" || e == "markdown");
+        let text = self.transcript.export(markdown, self.cfg.show_timestamps());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = path.with_file_name(format!(".{name}.tmp"));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    /// Saves unsaved text to the transcript's file when auto save is on.
+    /// The first save picks the file; later ones keep writing to it.
+    pub fn autosave(&mut self) {
+        self.last_autosave = Some(Instant::now());
+        if !self.cfg.auto_save() || !self.transcript.dirty || self.transcript.is_empty() {
+            return;
+        }
+        let first = self.saved_path.is_none();
+        let path = self.saved_path.clone().unwrap_or_else(|| self.new_file_in(&self.cfg.save_dir()));
+        match self.write_transcript(&path) {
+            Ok(()) => {
+                self.transcript.dirty = false;
+                self.autosave_failed = false;
+                if first {
+                    self.toast(format!("Auto saving to {}", config::tilde(&path)));
+                }
+                self.saved_path = Some(path);
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.autosave_failed, true) {
+                    self.toast_err(format!("Couldn't auto save to {}: {e}", config::tilde(&path)));
+                }
+            }
         }
     }
 
@@ -754,6 +818,7 @@ impl App {
         if self.transcript.is_empty() && self.transcript.interim.is_empty() {
             return;
         }
+        self.autosave();
         if self.transcript.dirty {
             self.modal = Some(Modal::Confirm(Confirm {
                 title: "Clear transcript?".into(),
@@ -770,6 +835,7 @@ impl App {
     fn clear(&mut self) {
         self.transcript.clear();
         self.saved_path = None;
+        self.started_at = if self.session.is_some() { Some(chrono::Local::now()) } else { None };
         self.scroll = 0;
         self.follow = true;
         if self.session.is_none() {
@@ -779,6 +845,7 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
+        self.autosave();
         if self.transcript.dirty && !self.transcript.is_empty() {
             let words = self.transcript.word_count();
             self.modal = Some(Modal::Confirm(Confirm {
@@ -886,6 +953,7 @@ impl App {
                 Ok("Stopping. The provider finalizes the last words before the session ends.".into())
             }
             Command::Clear { force } => {
+                self.autosave();
                 if self.transcript.dirty && !self.transcript.is_empty() && !force {
                     let words = self.transcript.word_count();
                     let how = match from {
@@ -1687,7 +1755,52 @@ mod tests {
         let (ptx, _prx) = mpsc::unbounded_channel();
         let mut a = App::new(cfg, reg, true, tx, ptx);
         a.cfg.general.insert("provider".into(), "demo".into());
+        // Tests must not write into the real save folder.
+        a.cfg.general.insert("auto_save".into(), false.into());
         a
+    }
+
+    #[test]
+    fn auto_save_keeps_one_file_per_transcript() {
+        let dir = std::env::temp_dir().join(format!("murmur-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = app();
+        a.cfg.general.insert("auto_save".into(), true.into());
+        a.cfg.general.insert("save_dir".into(), dir.to_string_lossy().into_owned().into());
+        a.started_at = Some(chrono::Local::now());
+        let stem = a.started_at.unwrap().format("%Y-%m-%d_%H%M").to_string();
+
+        a.autosave();
+        assert!(a.saved_path.is_none(), "nothing to save yet");
+
+        a.transcript.push(vec![providers::Utt::new(None, "hello", 0.0, 1.0)]);
+        a.autosave();
+        let first = a.saved_path.clone().unwrap();
+        assert_eq!(first, dir.join(format!("{stem}.md")));
+        assert!(!a.transcript.dirty);
+
+        a.transcript.push(vec![providers::Utt::new(None, "world", 1.0, 2.0)]);
+        a.autosave();
+        assert_eq!(a.saved_path.as_ref(), Some(&first));
+        let text = std::fs::read_to_string(&first).unwrap();
+        assert!(text.contains("hello") && text.contains("world"), "{text}");
+        assert!(!dir.join(format!(".{stem}.md.tmp")).exists());
+
+        // Clearing starts a new file, without overwriting the old one.
+        a.request_clear();
+        assert!(a.modal.is_none(), "saved text clears without asking");
+        a.started_at = Some(chrono::Local::now());
+        let stem2 = a.started_at.unwrap().format("%Y-%m-%d_%H%M").to_string();
+        a.transcript.push(vec![providers::Utt::new(None, "again", 0.0, 1.0)]);
+        a.request_quit();
+        assert!(a.quit, "quitting saves first, so there's nothing to ask");
+        let second = a.saved_path.clone().unwrap();
+        assert_ne!(second, first);
+        if stem2 == stem {
+            assert_eq!(second, dir.join(format!("{stem}-2.md")));
+        }
+        assert!(std::fs::read_to_string(&first).unwrap().contains("world"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1709,6 +1822,19 @@ mod tests {
         assert!(matches!(a.modal, Some(Modal::Confirm(_))));
         a.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(a.quit);
+    }
+
+    #[test]
+    fn clear_confirm_keys_are_unambiguous() {
+        let mut a = app();
+        a.transcript.push(vec![providers::Utt::new(None, "hello", 0.0, 1.0)]);
+        a.request_clear();
+        a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.modal.is_none());
+        assert!(!a.transcript.is_empty(), "Esc cancels");
+        a.request_clear();
+        a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(a.transcript.is_empty(), "c clears");
     }
 
     #[test]

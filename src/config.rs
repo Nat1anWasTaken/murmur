@@ -82,6 +82,12 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
                 dynamic: None,
             },
         ),
+        Field::new(
+            "auto_save",
+            "Auto save",
+            "Keep the transcript saved to its file as you record. The file is named when the first words arrive.",
+            Kind::Bool { default: true },
+        ),
         Field::new("show_timestamps", "Timestamps", "Show the time each paragraph starts.", Kind::Bool { default: true })
             .with_effect(Effect::Rerender),
         Field::new(
@@ -167,6 +173,10 @@ impl Config {
             "zh-cn" => ZhCN,
             _ => return None,
         })
+    }
+
+    pub fn auto_save(&self) -> bool {
+        get_bool(&self.general, "auto_save")
     }
 
     pub fn save_dir(&self) -> PathBuf {

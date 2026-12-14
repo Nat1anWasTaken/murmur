@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
         let allow = providers::schema::get_bool(&app.cfg.feature(features::mcp::ID), "allow_control");
         let server = mcp::Server::new(control, Arc::new(AtomicBool::new(allow)));
         let result = run_mcp(&mut app, server, &mut app_rx, &mut prov_rx, &mut cmd_rx).await;
+        app.autosave();
         app.abort();
         return result;
     }

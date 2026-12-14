@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::languages::{DEEPGRAM_NOVA2, DEEPGRAM_NOVA3, DEEPGRAM_NOVA3_MEDICAL, ENGLISH_ONLY};
-use super::schema::{Choice, Field, Kind, get_bool, get_int, get_list, get_str};
+use super::schema::{Choice, Field, Kind, get_bool, get_float, get_int, get_list, get_str};
 use super::ws::{self, Flow, WsHandler, json_msg};
 use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, group_by_speaker, http, pcm_bytes};
 
@@ -21,6 +21,18 @@ fn languages_for(model: &str) -> &'static [(&'static str, &'static str)] {
         "nova-2" | "nova-2-general" => DEEPGRAM_NOVA2,
         m if m.starts_with("nova-2-") => ENGLISH_ONLY,
         _ => DEEPGRAM_NOVA3,
+    }
+}
+
+fn is_flux(model: &str) -> bool {
+    model.starts_with("flux")
+}
+
+fn host(s: &Settings) -> &'static str {
+    match get_str(s, "region").as_str() {
+        "us" => "api.us.deepgram.com",
+        "eu" => "api.eu.deepgram.com",
+        _ => "api.deepgram.com",
     }
 }
 
@@ -50,12 +62,14 @@ impl Provider for Deepgram {
             Field::new(
                 "model",
                 "Model",
-                "Nova-3 is the most accurate. The nova-2 domain variants are English only.",
+                "Nova-3 is the most accurate. Flux ends each turn as a whole and never labels speakers. The nova-2 domain variants are English only.",
                 Kind::Select {
                     default: "nova-3",
                     options: Choice::list(&[
                         ("nova-3", "Nova-3 (general)"),
                         ("nova-3-medical", "Nova-3 Medical"),
+                        ("flux-general-multi", "Flux multilingual (turn-based, no speaker labels)"),
+                        ("flux-general-en", "Flux English (turn-based, no speaker labels)"),
                         ("nova-2", "Nova-2 (general)"),
                         ("nova-2-meeting", "Nova-2 Meeting"),
                         ("nova-2-phonecall", "Nova-2 Phone call"),
@@ -67,6 +81,13 @@ impl Provider for Deepgram {
                     custom: true,
                     dynamic: None,
                 },
+            ),
+            Field::select(
+                "region",
+                "Region",
+                "Pin processing to a region for data residency.",
+                "",
+                &[("", "Default"), ("us", "United States"), ("eu", "European Union")],
             ),
             Field::new(
                 "language",
@@ -80,6 +101,24 @@ impl Provider for Deepgram {
                 },
             ),
         ];
+        if is_flux(&model) {
+            f.retain(|x| x.key != "language");
+            if model == "flux-general-multi" {
+                f.push(Field::tags("language_hints", "Language hints", "Optional. Languages you expect, e.g. en, es.", "e.g. en, es"));
+            }
+            f.extend([
+                Field::tags("keyterms", "Key terms", "Words and names to recognize better, comma separated.", "e.g. Kubernetes, Nathan"),
+                Field::float(
+                    "eot_threshold",
+                    "End of turn",
+                    "Confidence needed to end a turn. Lower ends turns sooner, higher keeps sentences together.",
+                    0.7,
+                    (0.5, 1.0, 0.05),
+                ),
+                Field::int("eot_timeout_ms", "Turn timeout (ms)", "Silence that always ends a turn.", 5000, (500, 60000, 500)),
+            ]);
+            return f;
+        }
         if is_nova3(&model) && get_str(s, "language") == "multi" {
             f.push(Field::new(
                 "language_hints",
@@ -139,7 +178,26 @@ impl Provider for Deepgram {
 
     fn summary(&self, s: &Settings) -> String {
         let model = get_str(s, "model");
+        if is_flux(&model) {
+            let hints = get_list(s, "language_hints");
+            let lang = if model == "flux-general-en" {
+                "en".into()
+            } else if hints.is_empty() {
+                "auto".into()
+            } else {
+                hints.join(",")
+            };
+            return format!("{model} · {lang}");
+        }
         format!("{} · {}", model, get_str(s, "language"))
+    }
+
+    fn diarization(&self, s: &Settings) -> super::Diarization {
+        match (is_flux(&get_str(s, "model")), get_bool(s, "diarize")) {
+            (true, _) => super::Diarization::Unsupported,
+            (false, true) => super::Diarization::On,
+            (false, false) => super::Diarization::Off,
+        }
     }
 
     fn speaker_labels_key(&self) -> Option<&'static str> {
@@ -148,7 +206,7 @@ impl Provider for Deepgram {
 
     async fn test_key(&self, s: &Settings) -> Result<String> {
         let key = api_key(s, ENV, "Deepgram")?;
-        let resp = http().get("https://api.deepgram.com/v1/projects").header("Authorization", format!("Token {key}")).send().await?;
+        let resp = http().get(format!("https://{}/v1/projects", host(s))).header("Authorization", format!("Token {key}")).send().await?;
         let v: Value = check(resp).await?.json().await?;
         let n = v["projects"].as_array().map(|a| a.len()).unwrap_or(0);
         Ok(format!("Key works ({n} project{})", if n == 1 { "" } else { "s" }))
@@ -156,10 +214,14 @@ impl Provider for Deepgram {
 
     async fn run(&self, s: &Settings, audio: &mut AudioRx, sink: &EventSink) -> Result<()> {
         let key = api_key(s, ENV, "Deepgram")?;
-        let url = build_url(s);
+        let flux = is_flux(&get_str(s, "model"));
+        let url = if flux { flux_url(s) } else { build_url(s) };
         tracing::info!("deepgram connect {}", url);
         let ws = ws::connect(url.as_str(), &[("Authorization", format!("Token {key}"))]).await?;
         sink.connected();
+        if flux {
+            return ws::run(ws, audio, &mut FluxHandler::default(), sink).await;
+        }
         let mut h = Handler { diarize: get_bool(s, "diarize") };
         ws::run(ws, audio, &mut h, sink).await
     }
@@ -167,7 +229,7 @@ impl Provider for Deepgram {
 
 fn build_url(s: &Settings) -> url::Url {
     let model = get_str(s, "model");
-    let mut u = url::Url::parse("wss://api.deepgram.com/v1/listen").unwrap();
+    let mut u = url::Url::parse(&format!("wss://{}/v1/listen", host(s))).unwrap();
     {
         let mut q = u.query_pairs_mut();
         q.append_pair("model", &model)
@@ -205,6 +267,82 @@ fn build_url(s: &Settings) -> url::Url {
         }
     }
     u
+}
+
+/// Flux listens on /v2 and reports whole turns.
+fn flux_url(s: &Settings) -> url::Url {
+    let model = get_str(s, "model");
+    let mut u = url::Url::parse(&format!("wss://{}/v2/listen", host(s))).unwrap();
+    {
+        let mut q = u.query_pairs_mut();
+        q.append_pair("model", &model)
+            .append_pair("encoding", "linear16")
+            .append_pair("sample_rate", "16000")
+            .append_pair("eot_threshold", &format!("{:.2}", get_float(s, "eot_threshold").clamp(0.5, 1.0)))
+            .append_pair("eot_timeout_ms", &get_int(s, "eot_timeout_ms").clamp(500, 60000).to_string());
+        if model == "flux-general-multi" {
+            for h in get_list(s, "language_hints") {
+                q.append_pair("language_hint", &h);
+            }
+        }
+        for k in get_list(s, "keyterms") {
+            q.append_pair("keyterm", &k);
+        }
+    }
+    u
+}
+
+#[derive(Default)]
+struct FluxHandler {
+    /// Text of the open turn.
+    turn: Option<Utt>,
+    closing: bool,
+}
+
+impl WsHandler for FluxHandler {
+    fn on_audio(&mut self, pcm: &[i16]) -> Vec<Message> {
+        vec![Message::binary(pcm_bytes(pcm))]
+    }
+
+    fn on_end(&mut self) -> Vec<Message> {
+        self.closing = true;
+        // CloseStream alone drops the open turn; ending it first keeps it.
+        vec![json_msg(serde_json::json!({"type": "ForceEndTurn"})), json_msg(serde_json::json!({"type": "CloseStream"}))]
+    }
+
+    fn finished(&self) -> bool {
+        self.closing && self.turn.is_none()
+    }
+
+    fn on_text(&mut self, text: &str, sink: &EventSink) -> Result<Flow> {
+        let v: Value = serde_json::from_str(text)?;
+        match v["type"].as_str() {
+            Some("TurnInfo") => {
+                let transcript = v["transcript"].as_str().unwrap_or_default().trim();
+                let start = v["audio_window_start"].as_f64().unwrap_or(0.0);
+                let u = Utt::new(None, transcript, start, v["audio_window_end"].as_f64().unwrap_or(start));
+                if v["event"] == "EndOfTurn" {
+                    self.turn = None;
+                    sink.final_(vec![u]);
+                    sink.interim(vec![]);
+                } else if !transcript.is_empty() {
+                    sink.interim(vec![u.clone()]);
+                    self.turn = Some(u);
+                }
+            }
+            Some("Error") => bail!("{} ({})", v["description"].as_str().unwrap_or("error"), v["code"].as_str().unwrap_or("")),
+            Some("Warning") => sink.info(format!("Deepgram: {}", v["description"].as_str().unwrap_or("warning"))),
+            _ => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn on_finish(&mut self, sink: &EventSink) {
+        if let Some(t) = self.turn.take() {
+            sink.final_(vec![t]);
+            sink.interim(vec![]);
+        }
+    }
 }
 
 struct Handler {
@@ -331,6 +469,40 @@ mod tests {
         assert!(u.contains("diarize=true"));
         assert!(u.contains("keyterm=Nathan+Lee"));
         assert!(!u.contains("filler_words"));
+    }
+
+    #[test]
+    fn flux_turns() {
+        let mut s = Settings::new();
+        s.insert("model".into(), "flux-general-multi".into());
+        crate::providers::fill(&Deepgram, &mut s);
+        assert!(Deepgram.schema(&s).iter().all(|f| f.key != "diarize" && f.key != "language"));
+        assert_eq!(Deepgram.diarization(&s), crate::providers::Diarization::Unsupported);
+        s.insert("language_hints".into(), crate::providers::schema::parse_tags("en, es"));
+        let u = flux_url(&s).to_string();
+        assert!(u.starts_with("wss://api.deepgram.com/v2/listen?model=flux-general-multi"), "{u}");
+        assert!(u.contains("language_hint=es") && u.contains("eot_threshold=0.70"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = EventSink::new(tx, 1, 0.0, 16_000);
+        let mut h = FluxHandler::default();
+        h.on_text(r#"{"type":"TurnInfo","event":"Update","audio_window_start":4.2,"audio_window_end":5.0,"transcript":"I need"}"#, &sink).unwrap();
+        h.on_end();
+        assert!(!h.finished());
+        h.on_text(
+            r#"{"type":"TurnInfo","event":"EndOfTurn","audio_window_start":4.2,"audio_window_end":6.8,"transcript":"I need to cancel."}"#,
+            &sink,
+        )
+        .unwrap();
+        assert!(h.finished());
+        let mut finals = vec![];
+        while let Ok((_, e)) = rx.try_recv() {
+            if let crate::providers::ProviderEvent::Final(u) = e {
+                finals.extend(u);
+            }
+        }
+        assert_eq!(finals.len(), 1);
+        assert_eq!((finals[0].start, finals[0].end), (4.2, 6.8));
     }
 
     #[test]

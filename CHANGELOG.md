@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.1...v0.1.2) - 2026-12-14
+
+### Added
+
+- *(audio)* warn when the saved input device isn't available
+- *(audio)* record system audio natively
+
+### Fixed
+
+- *(audio)* support 24-bit capture and refuse duplex outputs on macOS
+
+### Other
+
+- Merge pull request #4 from Nat1anWasTaken/feat/native-system-audio
+- Merge remote-tracking branch 'origin/main' into feat/native-system-audio
+- drop macOS from the system audio job
+- on Windows, check only that system audio capture runs
+- *(audio)* on Windows, also report the virtual cable's input level
+- *(audio)* log playback errors and report played frames in the system audio test
+
 ## [0.1.1](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.0...v0.1.1) - 2026-12-14
 
 ### Added

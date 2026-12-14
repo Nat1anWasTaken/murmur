@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # release-plz looks up the PR that introduced each commit.
+      pull-requests: read
       # crates.io Trusted Publishing (OIDC): no CARGO_REGISTRY_TOKEN needed.
       id-token: write
     steps:

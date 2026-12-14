@@ -192,6 +192,12 @@ mod tests {
 
     #[test]
     fn the_skill_in_the_repository_has_this_name() {
-        assert!(SKILL_MD.starts_with("---\n") && SKILL_MD.contains(&format!("\nname: {NAME}\n")), "frontmatter names the skill {NAME}");
+        // By lines, since a Windows checkout may give the file CRLF endings.
+        let names = |md: &str| {
+            let mut lines = md.lines();
+            lines.next() == Some("---") && lines.take_while(|l| *l != "---").any(|l| l == format!("name: {NAME}"))
+        };
+        assert!(names(SKILL_MD), "frontmatter names the skill {NAME}");
+        assert!(names(&SKILL_MD.replace('\n', "\r\n")), "with CRLF line endings too");
     }
 }

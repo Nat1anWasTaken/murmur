@@ -6,7 +6,7 @@
 Real-time transcription in your terminal. Talk, and the text appears live, with speaker labels when the provider supports them.
 
 ```
- murmur   ● REC 03:12   Deepgram · nova-3 · multi ▾   Mic: MacBook Pro Microphone ▾   Speakers on    ▮▮▮▮▮▮▯▯▯▯▯▯
+ murmur   ● REC 03:12   Deepgram · nova-3 · multi · speakers ▾   Mic: MacBook Pro Microphone ▾    ▮▮▮▮▮▮▯▯▯▯▯▯
 ╭ Transcript ──────────────────────────────────────────────────────────────────────── 412 words · 03:10 ╮
 │  Alice   00:00                                                                                        │
 │ Okay, let's get started. Thanks everyone for joining the weekly sync.                                 │

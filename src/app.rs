@@ -56,7 +56,6 @@ pub enum Action {
     RenameSpeaker(String),
     PickProvider,
     PickDevice,
-    ToggleDiarization,
     Tab(usize),
     Item(usize),
     Adjust(usize, i64),
@@ -1681,7 +1680,6 @@ impl App {
             Action::RenameSpeaker(k) => self.rename_speaker(k),
             Action::PickProvider => self.pick_provider(),
             Action::PickDevice => self.pick_device(),
-            Action::ToggleDiarization => self.toggle_diarization(),
             Action::Tab(i) => self.settings_tab(i),
             Action::Item(i) => {
                 let editing_this = self.settings.as_ref().is_some_and(|s| s.editing.is_some() && s.focus == i);

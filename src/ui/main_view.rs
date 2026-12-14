@@ -55,22 +55,15 @@ fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
 
     let p = app.provider();
     let s = app.provider_settings(p.id());
-    let prov = format!("{} · {} ▾", p.name(), p.summary(&s));
+    let spk = if app.diarization() == Diarization::On { " · speakers" } else { "" };
+    let prov = format!("{} · {}{spk} ▾", p.name(), p.summary(&s));
     x += chip(f, app, x, y, max_x, &prov, ACCENT, CHIP, Some(Action::PickProvider)) + 1;
 
-    let (spk, spk_fg) = match app.diarization() {
-        Diarization::On => ("Speakers on", OK),
-        Diarization::Off => ("Speakers off", DIM),
-        Diarization::Unsupported => ("No speaker labels", DIM),
-    };
-    let spk_w = width(spk) + 3;
-    let dev = format!("Mic: {} ▾", app.device_label());
-    let dev_room = max_x.saturating_sub(x + spk_w);
+    let dev_room = max_x.saturating_sub(x);
     if dev_room > 12 {
-        let dev = truncate(&dev, dev_room.saturating_sub(3) as usize);
-        x += chip(f, app, x, y, max_x, &dev, Color::White, CHIP, Some(Action::PickDevice)) + 1;
+        let dev = truncate(&format!("Mic: {} ▾", app.device_label()), dev_room.saturating_sub(3) as usize);
+        chip(f, app, x, y, max_x, &dev, Color::White, CHIP, Some(Action::PickDevice));
     }
-    chip(f, app, x, y, max_x, spk, spk_fg, CHIP, Some(Action::ToggleDiarization));
 
     if meter_w > 0 {
         let level = app.level.get();

@@ -56,8 +56,13 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
         Field::new(
             "device",
             "Input device",
-            "Microphone to record from. To capture system audio, use a loopback device such as BlackHole.",
-            Kind::Select { default: "", options: vec![Choice::new("", "System default")], custom: false, dynamic: Some("devices") },
+            "Microphone to record from, or System audio to transcribe what's playing (a call or a video).",
+            Kind::Select {
+                default: "",
+                options: vec![Choice::new("", "System default"), Choice::new(crate::audio::SYSTEM_AUDIO, crate::audio::SYSTEM_AUDIO_LABEL)],
+                custom: false,
+                dynamic: Some("devices"),
+            },
         )
         .with_effect(Effect::RestartRecording),
         Field::new(
@@ -79,6 +84,27 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
         ),
         Field::new("show_timestamps", "Timestamps", "Show the time each paragraph starts.", Kind::Bool { default: true })
             .with_effect(Effect::Rerender),
+        Field::new(
+            "chinese",
+            "Chinese script",
+            "Convert Chinese text to Traditional or Simplified characters as it arrives, whatever the provider returns. \
+             The regional options also change wording (软件 → 軟體 for Taiwan). Changing this converts the current \
+             transcript too. Leave it off when transcribing Japanese, whose kanji would be converted as well.",
+            Kind::Select {
+                default: "off",
+                options: Choice::list(&[
+                    ("off", "Off"),
+                    ("zh-hant", "Traditional"),
+                    ("zh-tw", "Traditional (Taiwan)"),
+                    ("zh-hk", "Traditional (Hong Kong)"),
+                    ("zh-hans", "Simplified"),
+                    ("zh-cn", "Simplified (Mainland China)"),
+                ]),
+                custom: false,
+                dynamic: None,
+            },
+        )
+        .with_effect(Effect::Rerender),
     ]
 }
 
@@ -128,6 +154,19 @@ impl Config {
 
     pub fn show_timestamps(&self) -> bool {
         get_bool(&self.general, "show_timestamps")
+    }
+
+    /// The Chinese variant transcripts are converted to, if any.
+    pub fn chinese(&self) -> Option<zhconv::Variant> {
+        use zhconv::Variant::*;
+        Some(match get_str(&self.general, "chinese").as_str() {
+            "zh-hant" => ZhHant,
+            "zh-tw" => ZhTW,
+            "zh-hk" => ZhHK,
+            "zh-hans" => ZhHans,
+            "zh-cn" => ZhCN,
+            _ => return None,
+        })
     }
 
     pub fn save_dir(&self) -> PathBuf {
@@ -226,6 +265,7 @@ mod tests {
         back.fill(&providers);
         assert_eq!(get_str(&back.providers["deepgram"], "api_key"), "abc");
         assert!(back.show_timestamps());
+        assert_eq!(back.chinese(), None, "conversion is off by default");
         let _ = std::fs::remove_dir_all(dir);
     }
 

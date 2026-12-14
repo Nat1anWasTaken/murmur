@@ -98,6 +98,55 @@ impl Field {
         Self::new("api_key", "API key", "Stored in the config file. Leave empty to use the environment variable.", Kind::Secret { env })
     }
 
+    // Shorthands, so a provider's settings read as a list of fields rather
+    // than nested `Kind` literals. Chain `.custom()`, `.dynamic()` or
+    // `.with_effect()` for the less common options.
+
+    pub fn text(key: &'static str, label: &'static str, help: &'static str, default: &'static str, placeholder: &'static str) -> Self {
+        Self::new(key, label, help, Kind::Text { default, placeholder })
+    }
+
+    pub fn toggle(key: &'static str, label: &'static str, help: &'static str, default: bool) -> Self {
+        Self::new(key, label, help, Kind::Bool { default })
+    }
+
+    pub fn int(key: &'static str, label: &'static str, help: &'static str, default: i64, (min, max, step): (i64, i64, i64)) -> Self {
+        Self::new(key, label, help, Kind::Int { default, min, max, step })
+    }
+
+    pub fn float(key: &'static str, label: &'static str, help: &'static str, default: f64, (min, max, step): (f64, f64, f64)) -> Self {
+        Self::new(key, label, help, Kind::Float { default, min, max, step })
+    }
+
+    pub fn tags(key: &'static str, label: &'static str, help: &'static str, placeholder: &'static str) -> Self {
+        Self::new(key, label, help, Kind::Tags { placeholder })
+    }
+
+    /// A fixed list of `(value, label)` pairs.
+    pub fn select(key: &'static str, label: &'static str, help: &'static str, default: &'static str, options: &[(&str, &str)]) -> Self {
+        Self::select_from(key, label, help, default, Choice::list(options))
+    }
+
+    pub fn select_from(key: &'static str, label: &'static str, help: &'static str, default: &'static str, options: Vec<Choice>) -> Self {
+        Self::new(key, label, help, Kind::Select { default, options, custom: false, dynamic: None })
+    }
+
+    /// Let a select take a value that isn't in its list (a new model id).
+    pub fn custom(mut self) -> Self {
+        if let Kind::Select { custom, .. } = &mut self.kind {
+            *custom = true;
+        }
+        self
+    }
+
+    /// Let a select's list be fetched with `Provider::fetch_options(source)`.
+    pub fn dynamic(mut self, source: &'static str) -> Self {
+        if let Kind::Select { dynamic, .. } = &mut self.kind {
+            *dynamic = Some(source);
+        }
+        self
+    }
+
     pub fn default_value(&self) -> Value {
         match &self.kind {
             Kind::Secret { .. } => Value::String(String::new()),

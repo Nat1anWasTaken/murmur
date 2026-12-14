@@ -53,6 +53,10 @@ impl Provider for Demo {
         false
     }
 
+    fn mode(&self) -> super::Mode {
+        super::Mode::Local
+    }
+
     async fn test_key(&self, _s: &Settings) -> Result<String> {
         Ok("The demo needs no key".into())
     }

@@ -1,6 +1,6 @@
 [package]
 name = "murmur-tui"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Real-time speech-to-text transcription in your terminal, with speaker labels"
@@ -22,7 +22,7 @@ async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1"
 chrono = "0.4.46"
-cpal = "0.18.2"
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "7.0.0"
 futures = "0.3.34"
@@ -30,7 +30,7 @@ http-body-util = "0.1"
 hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 ratatui = "0.30.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2", "multipart"] }
 rmcp = { version = "3.13.0", default-features = false, features = ["macros", "server", "transport-io", "transport-streamable-http-server"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -45,3 +45,4 @@ tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-width = "0.2.3"
 url = "2.5.9"
+zhconv = "0.4.2"

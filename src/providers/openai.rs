@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::languages::ISO;
-use super::schema::{Choice, Field, Kind, get_int, get_str};
+use super::schema::{Choice, Field, Kind, get_int, get_list, get_str};
 use super::vad::Chunker;
 use super::ws::{self, Flow, WsHandler, json_msg};
-use super::{AudioRx, Diarization, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
+use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
 
 pub struct OpenAi;
 
@@ -25,6 +25,10 @@ fn needs_client_commit(model: &str) -> bool {
 
 fn uses_languages_array(model: &str) -> bool {
     model == "gpt-live-transcribe"
+}
+
+fn takes_keywords(model: &str) -> bool {
+    matches!(model, "gpt-live-transcribe" | "gpt-transcribe")
 }
 
 fn supports_prompt(model: &str) -> bool {
@@ -66,16 +70,16 @@ impl Provider for OpenAi {
             Field::new(
                 "model",
                 "Model",
-                "Realtime transcription model. OpenAI's realtime API doesn't label speakers.",
+                "Realtime transcription model. GPT Live Transcribe is recommended; the GPT-4o models and Whisper shut down in February 2027. OpenAI doesn't label speakers.",
                 Kind::Select {
-                    default: "gpt-4o-transcribe",
+                    default: "gpt-live-transcribe",
                     options: Choice::list(&[
-                        ("gpt-4o-transcribe", "GPT-4o Transcribe"),
-                        ("gpt-4o-mini-transcribe", "GPT-4o mini Transcribe"),
                         ("gpt-live-transcribe", "GPT Live Transcribe"),
-                        ("gpt-realtime-whisper", "GPT Realtime Whisper"),
                         ("gpt-transcribe", "GPT Transcribe"),
-                        ("whisper-1", "Whisper"),
+                        ("gpt-realtime-whisper", "GPT Realtime Whisper"),
+                        ("gpt-4o-transcribe", "GPT-4o Transcribe (deprecated)"),
+                        ("gpt-4o-mini-transcribe", "GPT-4o mini Transcribe (deprecated)"),
+                        ("whisper-1", "Whisper (deprecated)"),
                     ]),
                     custom: true,
                     dynamic: None,
@@ -94,6 +98,18 @@ impl Provider for OpenAi {
                 "Prompt",
                 "Optional context or vocabulary to guide the transcription.",
                 Kind::Text { default: "", placeholder: "e.g. Names: Nathan, Kubernetes" },
+            ));
+        }
+        if takes_keywords(&model) {
+            f.push(Field::tags("keywords", "Key terms", "Words and names to recognize better, comma separated.", "e.g. Kubernetes, Nathan"));
+        }
+        if model == "gpt-live-transcribe" {
+            f.push(Field::select(
+                "delay",
+                "Delay",
+                "How far behind the audio the text runs. Longer gives the model more context and better accuracy.",
+                "medium",
+                &[("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high")],
             ));
         }
         f.extend([
@@ -139,10 +155,6 @@ impl Provider for OpenAi {
         format!("{} · {}", get_str(s, "model"), if lang.is_empty() { "auto" } else { &lang })
     }
 
-    fn diarization(&self, _s: &Settings) -> Diarization {
-        Diarization::Unsupported
-    }
-
     async fn test_key(&self, s: &Settings) -> Result<String> {
         let key = api_key(s, ENV, "OpenAI")?;
         let resp = http().get("https://api.openai.com/v1/models").bearer_auth(&key).send().await?;
@@ -185,6 +197,16 @@ fn session_update(s: &Settings) -> Value {
     let prompt = get_str(s, "prompt");
     if supports_prompt(&model) && !prompt.trim().is_empty() {
         tr["prompt"] = prompt.trim().into();
+    }
+    let keywords = get_list(s, "keywords");
+    if takes_keywords(&model) && !keywords.is_empty() {
+        tr["keywords"] = json!(keywords);
+    }
+    if model == "gpt-live-transcribe" {
+        let delay = get_str(s, "delay");
+        if !delay.is_empty() {
+            tr["delay"] = delay.into();
+        }
     }
     let silence = get_int(s, "silence_ms").clamp(200, 3000);
     let td = match resolved_turn_detection(s).as_str() {
@@ -389,6 +411,7 @@ mod tests {
         let input = &v["session"]["audio"]["input"];
         assert!(input["turn_detection"].is_null());
         assert_eq!(input["transcription"]["languages"][0], "en");
+        assert_eq!(input["transcription"]["delay"], "medium");
         assert_eq!(resolved_turn_detection(&s), "client");
     }
 

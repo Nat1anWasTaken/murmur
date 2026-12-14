@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::schema::{Choice, Field, Kind, get_bool, get_int, get_list, get_str};
 use super::ws::{self, Flow, WsHandler, json_msg};
-use super::{AudioRx, Diarization, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
+use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
 
 pub struct AssemblyAi;
 
@@ -114,8 +114,8 @@ impl Provider for AssemblyAi {
         if langs.is_empty() { m } else { format!("{m} · {}", langs.join(",")) }
     }
 
-    fn diarization(&self, s: &Settings) -> Diarization {
-        if get_bool(s, "speaker_labels") { Diarization::On } else { Diarization::Off }
+    fn speaker_labels_key(&self) -> Option<&'static str> {
+        Some("speaker_labels")
     }
 
     async fn test_key(&self, s: &Settings) -> Result<String> {

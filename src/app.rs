@@ -267,13 +267,15 @@ pub fn ctrl_c(k: &KeyEvent) -> bool {
 
 impl App {
     pub fn new(cfg: Config, reg: Registry, demo: bool, events: mpsc::UnboundedSender<AppEvent>, provider_tx: providers::EventTx) -> Self {
+        let mut transcript = Transcript::default();
+        transcript.set_chinese(cfg.chinese());
         Self {
             cfg,
             providers: reg.providers,
             features: reg.features,
             feature_ctx: None,
             demo,
-            transcript: Transcript::default(),
+            transcript,
             rec: Rec::Idle,
             session: None,
             next_session: 1,
@@ -340,8 +342,8 @@ impl App {
 
     pub fn has_key(&self, p: &dyn Provider) -> bool {
         match p.env_var() {
-            Some(env) => providers::key_from(&self.cfg.settings(p.id()), env).is_some(),
-            None => true,
+            Some(env) if p.key_required() => providers::key_from(&self.cfg.settings(p.id()), env).is_some(),
+            _ => true,
         }
     }
 
@@ -377,7 +379,7 @@ impl App {
     /// provider that has settings, then each feature.
     pub fn sections(&self) -> Vec<Scope> {
         let mut v = vec![Scope::General];
-        v.extend(self.providers.iter().filter(|p| p.env_var().is_some()).map(|p| Scope::Provider(p.id().into())));
+        v.extend(self.providers.iter().filter(|p| p.mode() != providers::Mode::Local).map(|p| Scope::Provider(p.id().into())));
         v.extend(self.features.iter().map(|f| Scope::Feature(f.id().into())));
         v
     }
@@ -816,14 +818,9 @@ impl App {
 
     fn toggle_diarization(&mut self) {
         let p = self.provider();
-        let key = match p.id() {
-            "deepgram" => "diarize",
-            "assemblyai" => "speaker_labels",
-            "speechmatics" => "diarization",
-            _ => {
-                self.toast(format!("{} doesn't label speakers in real time", p.name()));
-                return;
-            }
+        let Some(key) = p.speaker_labels_key() else {
+            self.toast(format!("{} doesn't label speakers in real time", p.name()));
+            return;
         };
         let scope = Scope::Provider(p.id().to_string());
         let on = !get_bool(&self.cfg.settings(p.id()), key);
@@ -1076,6 +1073,9 @@ impl App {
         match scope {
             Scope::General => {
                 self.cfg.general.insert(key.into(), v);
+                if key == "chinese" {
+                    self.transcript.set_chinese(self.cfg.chinese());
+                }
             }
             Scope::Provider(id) => {
                 let p = self.provider_by_id(id);
@@ -1745,17 +1745,53 @@ mod tests {
                 Nav::Page { scope, nested, .. } => format!("{}{scope:?}", if *nested { "  " } else { "" }),
             })
             .collect();
+        let n = a.providers.iter().filter(|p| p.mode() != providers::Mode::Local).count();
         assert_eq!(labels[0], "General");
         assert_eq!(labels[1], "[Providers]");
-        assert!(labels[2..7].iter().all(|l| l.starts_with("  Provider(")), "{labels:?}");
-        assert_eq!(labels[7], "[Features]");
-        assert_eq!(labels[8], "  Feature(\"mcp\")");
+        assert!(labels[2..2 + n].iter().all(|l| l.starts_with("  Provider(")), "{labels:?}");
+        assert_eq!(labels[2 + n], "[Features]");
+        assert_eq!(labels[3 + n], "  Feature(\"mcp\")");
         // Page indexes line up with sections(), which Tab and the number keys use.
         for n in &nav {
             if let Nav::Page { scope, index, .. } = n {
                 assert_eq!(a.tab_scope(*index), *scope);
             }
         }
+    }
+
+    fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| crate::ui::draw(f, a)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect()
+    }
+
+    #[test]
+    fn long_provider_list_scrolls_in_the_sidebar() {
+        let mut a = app();
+        a.open_settings();
+        let last = a.sections().iter().rposition(|s| matches!(s, Scope::Provider(_))).unwrap();
+        let name = a
+            .provider_by_id(&match a.tab_scope(last) {
+                Scope::Provider(id) => id,
+                _ => unreachable!(),
+            })
+            .unwrap()
+            .name();
+        a.settings.as_mut().unwrap().tab = last;
+        let lines = screen(&mut a, 120, 30);
+        if std::env::var_os("MURMUR_PRINT_SCREEN").is_some() {
+            println!("{}", lines.join("\n"));
+        }
+        let sidebar: Vec<String> = lines.iter().map(|l| l.chars().take(22).collect()).collect();
+        assert!(sidebar.iter().any(|l| l.contains(name)), "{name} not visible:\n{}", sidebar.join("\n"));
+        assert!(sidebar.iter().any(|l| l.contains("↑ more")), "{}", sidebar.join("\n"));
+        // At the top, General shows and the list continues below.
+        a.settings.as_mut().unwrap().tab = 0;
+        let lines = screen(&mut a, 120, 30);
+        let sidebar: Vec<String> = lines.iter().map(|l| l.chars().take(22).collect()).collect();
+        assert!(sidebar.iter().any(|l| l.contains("General")));
+        assert!(sidebar.iter().any(|l| l.contains("↓ more")), "{}", sidebar.join("\n"));
     }
 
     #[test]
@@ -1779,6 +1815,16 @@ mod tests {
         assert!(a.cache.is_some(), "no effect declared");
         a.set_value(&Scope::General, "show_timestamps", false.into());
         assert!(a.cache.is_none(), "Rerender clears the cache");
+    }
+
+    #[test]
+    fn chinese_setting_converts_transcript() {
+        let mut a = app();
+        a.transcript.push(vec![providers::Utt::new(None, "简体中文", 0.0, 1.0)]);
+        a.set_value(&Scope::General, "chinese", "zh-hant".into());
+        assert_eq!(a.transcript.segments[0].text, "簡體中文");
+        a.transcript.push(vec![providers::Utt::new(None, "后来", 1.0, 2.0)]);
+        assert_eq!(a.transcript.segments[1].text, "後來");
     }
 
     fn cmd(a: &mut App, c: Command) -> control::Reply {

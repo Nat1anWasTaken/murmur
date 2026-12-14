@@ -1,23 +1,21 @@
 //! OpenRouter has no streaming recognition, so speech is cut at pauses
 //! and each utterance is sent to the transcription endpoint.
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
+use super::chunked::{self, Clip, ReqError, Transcribe, send_json};
 use super::languages::ISO;
-use super::schema::{Choice, Field, Kind, get_float, get_int, get_str};
-use super::vad::{Chunker, wav};
-use super::{AudioRx, Diarization, EventSink, Provider, Settings, Utt, api_key, http, http_error, key_from};
+use super::schema::{Choice, Field, Kind, get_str};
+use super::{AudioRx, EventSink, Mode, Provider, Settings, api_key, http, http_error, key_from};
 
 pub struct OpenRouter;
 
 const ENV: &str = "OPENROUTER_API_KEY";
-const RATE: u32 = 16_000;
 const BASE: &str = "https://openrouter.ai/api/v1";
 
 #[async_trait]
@@ -35,7 +33,7 @@ impl Provider for OpenRouter {
     }
 
     fn schema(&self, _s: &Settings) -> Vec<Field> {
-        vec![
+        let mut f = vec![
             Field::secret(ENV),
             Field::new(
                 "model",
@@ -63,34 +61,18 @@ impl Provider for OpenRouter {
                 "Optional context or vocabulary for the model.",
                 Kind::Text { default: "", placeholder: "e.g. Names: Nathan, Kubernetes" },
             ),
-            Field::new(
-                "threshold_db",
-                "Speech threshold (dB)",
-                "Audio louder than this counts as speech. Raise it in noisy rooms.",
-                Kind::Int { default: -45, min: -70, max: -10, step: 5 },
-            ),
-            Field::new(
-                "silence_ms",
-                "Pause to split (ms)",
-                "A pause this long ends an utterance and sends it for transcription.",
-                Kind::Int { default: 700, min: 200, max: 3000, step: 100 },
-            ),
-            Field::new(
-                "max_secs",
-                "Max chunk (s)",
-                "Long speech without pauses is sent in pieces of at most this length.",
-                Kind::Float { default: 15.0, min: 3.0, max: 60.0, step: 1.0 },
-            ),
-        ]
+        ];
+        f.extend(chunked::fields());
+        f
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::Chunked
     }
 
     fn summary(&self, s: &Settings) -> String {
         let lang = get_str(s, "language");
         format!("{} · {}", get_str(s, "model"), if lang.is_empty() { "auto" } else { &lang })
-    }
-
-    fn diarization(&self, _s: &Settings) -> Diarization {
-        Diarization::Unsupported
     }
 
     async fn test_key(&self, s: &Settings) -> Result<String> {
@@ -138,110 +120,37 @@ impl Provider for OpenRouter {
 
     async fn run(&self, s: &Settings, audio: &mut AudioRx, sink: &EventSink) -> Result<()> {
         let key = api_key(s, ENV, "OpenRouter")?;
-        let cfg = Request { key, model: get_str(s, "model"), language: get_str(s, "language"), prompt: get_str(s, "prompt").trim().to_string() };
-        let mut chunker = Chunker::new(RATE, get_int(s, "threshold_db") as f64, get_int(s, "silence_ms").max(200) as u64, get_float(s, "max_secs"));
-        let client = http();
-        sink.connected();
-
-        let (res_tx, mut res_rx) = mpsc::unbounded_channel::<(u64, f64, f64, Result<String, ReqError>)>();
-        let mut next_seq = 0u64;
-        let mut next_emit = 0u64;
-        let mut done: BTreeMap<u64, (f64, f64, Result<String, ReqError>)> = BTreeMap::new();
-        let mut inflight = 0usize;
-        let mut audio_done = false;
-        let mut listening = false;
-
-        let mut send = |seg: super::vad::Segment, inflight: &mut usize| {
-            let seq = next_seq;
-            next_seq += 1;
-            *inflight += 1;
-            let (client, cfg, tx) = (client.clone(), cfg.clone(), res_tx.clone());
-            tokio::spawn(async move {
-                let r = transcribe(&client, &cfg, &seg.samples).await;
-                let _ = tx.send((seq, seg.start, seg.end, r));
-            });
+        let t = Request {
+            client: http(),
+            key,
+            model: get_str(s, "model"),
+            language: get_str(s, "language"),
+            prompt: get_str(s, "prompt").trim().to_string(),
         };
-
-        loop {
-            tokio::select! {
-                chunk = audio.recv(), if !audio_done => match chunk {
-                    Some(c) => {
-                        sink.count(c.len());
-                        if let Some(seg) = chunker.push(&c) {
-                            send(seg, &mut inflight);
-                        }
-                    }
-                    None => {
-                        audio_done = true;
-                        if let Some(seg) = chunker.flush() {
-                            send(seg, &mut inflight);
-                        }
-                    }
-                },
-                Some((seq, start, end, r)) = res_rx.recv() => {
-                    inflight -= 1;
-                    done.insert(seq, (start, end, r));
-                    while let Some((start, end, r)) = done.remove(&next_emit) {
-                        next_emit += 1;
-                        match r {
-                            Ok(t) => sink.final_(vec![Utt::new(None, t, start, end)]),
-                            Err(ReqError::Fatal(e)) => bail!("{e}"),
-                            Err(ReqError::Retryable(e)) => sink.error(format!("OpenRouter: {e}")),
-                        }
-                    }
-                },
-            }
-            let now_listening = chunker.in_speech() || inflight > 0;
-            if now_listening != listening || inflight > 0 {
-                listening = now_listening;
-                let secs = sink.stream_secs();
-                let label = if inflight > 0 { "transcribing…" } else { "listening…" };
-                sink.interim(if listening { vec![Utt::new(None, label, secs, secs)] } else { vec![] });
-            }
-            if audio_done && inflight == 0 {
-                break;
-            }
-        }
-        sink.interim(vec![]);
-        Ok(())
+        chunked::run(self.name(), s, audio, sink, Arc::new(t)).await
     }
 }
 
-#[derive(Clone)]
 struct Request {
+    client: reqwest::Client,
     key: String,
     model: String,
     language: String,
     prompt: String,
 }
 
-enum ReqError {
-    Fatal(String),
-    Retryable(String),
-}
-
-async fn transcribe(client: &reqwest::Client, cfg: &Request, samples: &[i16]) -> Result<String, ReqError> {
-    let data = base64::engine::general_purpose::STANDARD.encode(wav(samples, RATE));
-    let mut body = json!({"model": cfg.model, "input_audio": {"data": data, "format": "wav"}});
-    if !cfg.language.is_empty() {
-        body["language"] = cfg.language.clone().into();
+#[async_trait]
+impl Transcribe for Request {
+    async fn transcribe(&self, clip: Clip) -> Result<String, ReqError> {
+        let data = base64::engine::general_purpose::STANDARD.encode(clip.wav());
+        let mut body = json!({"model": self.model, "input_audio": {"data": data, "format": "wav"}});
+        if !self.language.is_empty() {
+            body["language"] = self.language.clone().into();
+        }
+        if !self.prompt.is_empty() {
+            body["prompt"] = self.prompt.clone().into();
+        }
+        let v = send_json(self.client.post(format!("{BASE}/audio/transcriptions")).bearer_auth(&self.key).json(&body)).await?;
+        Ok(v["text"].as_str().unwrap_or_default().to_string())
     }
-    if !cfg.prompt.is_empty() {
-        body["prompt"] = cfg.prompt.clone().into();
-    }
-    let resp = client
-        .post(format!("{BASE}/audio/transcriptions"))
-        .bearer_auth(&cfg.key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ReqError::Retryable(e.to_string()))?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.map_err(|e| ReqError::Retryable(e.to_string()))?;
-    if !(200..300).contains(&status) {
-        let msg = http_error(status, &text);
-        return Err(if matches!(status, 400..=404) { ReqError::Fatal(msg) } else { ReqError::Retryable(msg) });
-    }
-    let v: Value = serde_json::from_str(&text).map_err(|e| ReqError::Retryable(e.to_string()))?;
-    Ok(v["text"].as_str().unwrap_or_default().trim().to_string())
 }

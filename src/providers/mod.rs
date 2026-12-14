@@ -1,15 +1,30 @@
 //! Speech-to-text providers.
 
+pub mod alibaba;
 pub mod assemblyai;
+pub mod azure;
+pub mod cartesia;
+pub mod chunked;
 pub mod deepgram;
 pub mod demo;
+pub mod elevenlabs;
+pub mod gladia;
+pub mod google;
+pub mod inworld;
 pub mod languages;
+pub mod meta;
+pub mod mistral;
 pub mod openai;
+pub mod openai_compat;
 pub mod openrouter;
+pub mod phrases;
+pub mod revai;
 pub mod schema;
+pub mod soniox;
 pub mod speechmatics;
 pub mod vad;
 pub mod ws;
+pub mod xai;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +75,28 @@ pub enum Diarization {
     Unsupported,
 }
 
+/// How a provider turns audio into text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Audio streams to the service, which returns text as you speak.
+    Streaming,
+    /// The service has no streaming API: speech is cut at pauses on this
+    /// device and each utterance is uploaded once it ends (see `chunked`).
+    Chunked,
+    /// Runs without a service (the demo).
+    Local,
+}
+
+impl Mode {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Mode::Streaming => "Streaming speech to text",
+            Mode::Chunked => "Transcribed at each pause",
+            Mode::Local => "Runs locally",
+        }
+    }
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// Key of the provider's table in the config file.
@@ -70,14 +107,33 @@ pub trait Provider: Send + Sync {
     fn normalize(&self, _s: &mut Settings) {}
     /// Short description for the header, e.g. "nova-3 · multi".
     fn summary(&self, s: &Settings) -> String;
-    fn diarization(&self, s: &Settings) -> Diarization;
+    fn mode(&self) -> Mode {
+        Mode::Streaming
+    }
+    /// The Bool field that turns speaker labels on, if the provider can
+    /// label speakers. The `l` key and the MCP status use it.
+    fn speaker_labels_key(&self) -> Option<&'static str> {
+        None
+    }
+    fn diarization(&self, s: &Settings) -> Diarization {
+        match self.speaker_labels_key() {
+            Some(k) if schema::get_bool(s, k) => Diarization::On,
+            Some(_) => Diarization::Off,
+            None => Diarization::Unsupported,
+        }
+    }
     fn sample_rate(&self) -> u32 {
         16_000
     }
     fn needs_audio(&self) -> bool {
         true
     }
+    /// Environment variable used when the API key field is empty.
     fn env_var(&self) -> Option<&'static str>;
+    /// False for services that work without a key (a local server).
+    fn key_required(&self) -> bool {
+        self.env_var().is_some()
+    }
     async fn test_key(&self, s: &Settings) -> Result<String>;
     async fn fetch_options(&self, _key: &str, _s: &Settings) -> Result<Vec<Choice>> {
         bail!("This list can't be refreshed")
@@ -91,9 +147,23 @@ pub fn registry(demo: bool) -> Vec<Arc<dyn Provider>> {
         Arc::new(deepgram::Deepgram),
         Arc::new(assemblyai::AssemblyAi),
         Arc::new(speechmatics::Speechmatics),
+        Arc::new(soniox::Soniox),
+        Arc::new(elevenlabs::ElevenLabs),
+        Arc::new(gladia::Gladia),
+        Arc::new(revai::RevAi),
+        Arc::new(xai::Xai),
+        Arc::new(mistral::Mistral),
+        Arc::new(cartesia::Cartesia),
+        Arc::new(inworld::Inworld),
+        Arc::new(meta::Meta),
+        Arc::new(alibaba::Alibaba),
         Arc::new(openai::OpenAi),
         Arc::new(openrouter::OpenRouter),
+        Arc::new(google::Gemini),
+        Arc::new(google::GoogleCloud),
+        Arc::new(azure::Azure),
     ];
+    v.extend(openai_compat::specs().into_iter().map(|s| Arc::new(openai_compat::Compat(s)) as Arc<dyn Provider>));
     if demo {
         v.insert(0, Arc::new(demo::Demo));
     }
@@ -320,6 +390,77 @@ mod tests {
         assert_eq!(g[0].text, "Hi there.");
         assert_eq!(g[0].end, 1.0);
         assert_eq!(g[1].speaker.as_deref(), Some("1"));
+    }
+
+    /// Checks every provider's schema, so a new provider can't ship with a
+    /// broken settings page.
+    #[test]
+    fn providers_are_well_formed() {
+        use schema::Kind;
+        let reg = registry(true);
+        let mut ids = std::collections::HashSet::new();
+        for p in &reg {
+            assert!(ids.insert(p.id()), "duplicate id {}", p.id());
+            assert!(!p.id().contains(['.', ' ']), "{}: id is a config table key", p.id());
+            assert!(p.name().chars().count() <= 13, "{}: name too long for the sidebar", p.name());
+            let mut s = Settings::new();
+            fill(p.as_ref(), &mut s);
+            let fields = p.schema(&s);
+            let mut keys = std::collections::HashSet::new();
+            for f in &fields {
+                assert!(keys.insert(f.key), "{}: duplicate field {}", p.id(), f.key);
+                match &f.kind {
+                    Kind::Select { default, options, custom, .. } => {
+                        assert!(*custom || options.iter().any(|c| c.value == *default), "{}.{}: default not in options", p.id(), f.key);
+                    }
+                    Kind::Int { default, min, max, .. } => assert!((min..=max).contains(&default), "{}.{}", p.id(), f.key),
+                    Kind::Float { default, min, max, .. } => assert!((min..=max).contains(&default), "{}.{}", p.id(), f.key),
+                    Kind::Secret { env } => assert_eq!(Some(*env), p.env_var(), "{}: key field and env_var differ", p.id()),
+                    _ => {}
+                }
+            }
+            if let Some(k) = p.speaker_labels_key() {
+                assert!(
+                    fields.iter().any(|f| f.key == k && matches!(f.kind, Kind::Bool { .. })),
+                    "{}: speaker_labels_key {k} isn't a Bool field",
+                    p.id()
+                );
+            }
+            if p.mode() != Mode::Local {
+                assert!(p.env_var().is_some(), "{}: needs an env var for its key", p.id());
+            }
+            let _ = p.summary(&s);
+        }
+    }
+
+    /// Network check: every provider's key test rejects a fake key with an
+    /// auth error, so none of the check URLs is stale. `cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn key_checks_reject_fake_keys() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut bad = vec![];
+        for p in registry(false) {
+            if !p.key_required() {
+                continue;
+            }
+            let mut s = Settings::new();
+            fill(p.as_ref(), &mut s);
+            s.insert("api_key".into(), "invalid-key-for-testing".into());
+            s.insert("region".into(), if p.id() == "azure" { "eastus" } else { "" }.into());
+            let r = p.test_key(&s).await;
+            let msg = match &r {
+                Ok(m) => format!("OK?! {m}"),
+                Err(e) => format!("{e:#}"),
+            };
+            println!("{:<14} {msg:.110}", p.id());
+            // AssemblyAI's token endpoint answers a bad key with 404 "Invalid API key".
+            let stale = msg.contains("HTTP 404") && !msg.to_lowercase().contains("key");
+            if r.is_ok() || stale || msg.contains("error sending request") {
+                bad.push(format!("{}: {msg}", p.id()));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

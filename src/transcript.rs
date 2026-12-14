@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use zhconv::Variant;
+
 use crate::providers::Utt;
 
 /// A new paragraph starts after a pause this long, even for the same speaker.
@@ -25,6 +27,8 @@ pub struct Transcript {
     pub dirty: bool,
     /// Bumped on every change, for render caching.
     pub version: u64,
+    /// Convert Chinese text to this variant as it arrives.
+    chinese: Option<Variant>,
 }
 
 impl Transcript {
@@ -33,13 +37,14 @@ impl Transcript {
     }
 
     pub fn push(&mut self, utts: Vec<Utt>) {
-        for u in utts {
+        for mut u in utts {
             if u.text.trim().is_empty() {
                 continue;
             }
             if let Some(s) = &u.speaker {
                 self.note_speaker(s);
             }
+            self.convert(&mut u);
             self.segments.push(u);
             self.dirty = true;
         }
@@ -47,11 +52,12 @@ impl Transcript {
         self.version += 1;
     }
 
-    pub fn set_interim(&mut self, utts: Vec<Utt>) {
-        for u in &utts {
+    pub fn set_interim(&mut self, mut utts: Vec<Utt>) {
+        for u in &mut utts {
             if let Some(s) = &u.speaker {
                 self.note_speaker(s);
             }
+            self.convert(u);
         }
         if utts != self.interim {
             self.interim = utts;
@@ -60,7 +66,41 @@ impl Transcript {
     }
 
     pub fn clear(&mut self) {
-        *self = Transcript { version: self.version + 1, ..Default::default() };
+        *self = Transcript { version: self.version + 1, chinese: self.chinese, ..Default::default() };
+    }
+
+    /// Set the Chinese variant that text is converted to (None leaves text as
+    /// the provider sent it) and convert what's already there. Going back to
+    /// None keeps the text as it is now: the original can't be recovered.
+    pub fn set_chinese(&mut self, target: Option<Variant>) {
+        if self.chinese == target {
+            return;
+        }
+        self.chinese = target;
+        let Some(v) = target else { return };
+        let mut changed = false;
+        for u in self.segments.iter_mut() {
+            let t = zhconv::zhconv(&u.text, v);
+            if t != u.text {
+                u.text = t;
+                changed = true;
+            }
+        }
+        for u in self.interim.iter_mut() {
+            u.text = zhconv::zhconv(&u.text, v);
+        }
+        if changed {
+            self.dirty = true;
+        }
+        self.version += 1;
+    }
+
+    fn convert(&self, u: &mut Utt) {
+        if let Some(v) = self.chinese
+            && u.text.chars().any(is_cjk)
+        {
+            u.text = zhconv::zhconv(&u.text, v);
+        }
     }
 
     fn note_speaker(&mut self, s: &str) {
@@ -252,6 +292,29 @@ mod tests {
         assert_eq!(t.blocks()[0].text, "你好。今天天氣很好。 OK");
         assert_eq!(count_words("你好 world"), 3);
         assert_eq!(t.export(false, false), "你好。今天天氣很好。 OK\n");
+    }
+
+    #[test]
+    fn converts_chinese() {
+        let mut t = Transcript::default();
+        t.push(vec![u(None, "软件开发", 0.0, 1.0)]);
+        t.dirty = false;
+        t.set_chinese(Some(Variant::ZhTW));
+        assert_eq!(t.segments[0].text, "軟體開發", "existing text is converted");
+        assert!(t.dirty);
+        t.push(vec![u(None, "这是一个测试 hello", 1.0, 2.0)]);
+        assert_eq!(t.segments[1].text, "這是一個測試 hello");
+        t.set_interim(vec![u(None, "网络", 2.0, 3.0)]);
+        assert_eq!(t.interim[0].text, "網絡");
+        t.clear();
+        t.push(vec![u(None, "简体", 0.0, 1.0)]);
+        assert_eq!(t.segments[0].text, "簡體", "clearing keeps the setting");
+
+        t.set_chinese(Some(Variant::ZhHans));
+        assert_eq!(t.segments[0].text, "简体");
+        t.set_chinese(None);
+        t.push(vec![u(None, "繁體", 1.0, 2.0)]);
+        assert_eq!(t.segments[1].text, "繁體", "off leaves text alone");
     }
 
     #[test]

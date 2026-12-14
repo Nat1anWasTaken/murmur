@@ -34,6 +34,9 @@ pub trait WsHandler: Send {
     fn drain_timeout(&self) -> Duration {
         Duration::from_secs(8)
     }
+    /// The stream ended without an error. Services that never finalize the
+    /// last words can turn their in-progress text into final text here.
+    fn on_finish(&mut self, _sink: &EventSink) {}
 }
 
 pub async fn connect(url: &str, headers: &[(&'static str, String)]) -> Result<Ws> {
@@ -115,7 +118,40 @@ pub async fn run<H: WsHandler>(ws: Ws, audio: &mut AudioRx, h: &mut H, sink: &Ev
         }
     };
     let _ = w.send(Message::Close(None)).await;
+    if result.is_ok() {
+        h.on_finish(sink);
+    }
     result
+}
+
+/// Read messages until `ready` accepts one, for services that want the
+/// client to wait (for a "session created" event, say) before sending
+/// audio. `ready` returns an error for a message that means failure.
+pub async fn wait_for(ws: &mut Ws, mut ready: impl FnMut(&serde_json::Value) -> Result<bool>) -> Result<serde_json::Value> {
+    let fut = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    let v: serde_json::Value = serde_json::from_str(t.as_str())?;
+                    if ready(&v)? {
+                        return Ok(v);
+                    }
+                }
+                Some(Ok(Message::Close(f))) => match f {
+                    Some(f) if !f.reason.is_empty() => bail!("server closed the connection ({}): {}", u16::from(f.code), f.reason),
+                    Some(f) => bail!("server closed the connection ({})", u16::from(f.code)),
+                    None => bail!("server closed the connection"),
+                },
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(anyhow!(e)),
+                None => bail!("connection closed"),
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(15), fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("timed out waiting for the session to start"),
+    }
 }
 
 pub fn json_msg(v: serde_json::Value) -> Message {

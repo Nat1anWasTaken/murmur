@@ -1,20 +1,24 @@
 //! Speech-to-text providers.
 
 pub mod assemblyai;
+pub mod cartesia;
 pub mod chunked;
 pub mod deepgram;
 pub mod demo;
 pub mod elevenlabs;
 pub mod gladia;
 pub mod languages;
+pub mod mistral;
 pub mod openai;
 pub mod openrouter;
+pub mod phrases;
 pub mod revai;
 pub mod schema;
 pub mod soniox;
 pub mod speechmatics;
 pub mod vad;
 pub mod ws;
+pub mod xai;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +145,9 @@ pub fn registry(demo: bool) -> Vec<Arc<dyn Provider>> {
         Arc::new(elevenlabs::ElevenLabs),
         Arc::new(gladia::Gladia),
         Arc::new(revai::RevAi),
+        Arc::new(xai::Xai),
+        Arc::new(mistral::Mistral),
+        Arc::new(cartesia::Cartesia),
         Arc::new(openai::OpenAi),
         Arc::new(openrouter::OpenRouter),
     ];

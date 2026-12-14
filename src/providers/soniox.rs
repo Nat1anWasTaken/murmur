@@ -1,7 +1,6 @@
 //! Soniox real-time API. Results come as tokens (often parts of words, with
-//! their own leading spaces) that are final or not; final ones are sent once.
-//! Final tokens are held until a sentence, endpoint or speaker change ends
-//! them, so the transcript gets whole phrases instead of word pieces.
+//! their own leading spaces) that are final or not; final ones are sent once
+//! and are held in [`Phrases`] until their sentence ends.
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -9,6 +8,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::languages::ISO;
+use super::phrases::{Phrases, append};
 use super::schema::{Choice, Field, get_bool, get_int, get_list, get_str};
 use super::ws::{self, Flow, WsHandler, json_msg};
 use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
@@ -191,39 +191,18 @@ struct Handler {
     diarize: bool,
     /// Show translated tokens instead of the original speech.
     translated: bool,
-    /// Final text waiting for the end of its sentence.
-    pending: Vec<Utt>,
+    /// Final tokens waiting for the end of their sentence.
+    phrases: Phrases,
     finished: bool,
 }
 
-/// Ends a phrase: flush what's pending so it shows as final text.
-fn ends_sentence(text: &str) -> bool {
-    text.trim_end().ends_with(['.', '?', '!', '。', '？', '！', '…'])
-}
-
-fn push_token(out: &mut Vec<Utt>, spk: Option<String>, text: &str, start: f64, end: f64) {
-    match out.last_mut() {
-        Some(u) if u.speaker == spk => {
-            u.text.push_str(text);
-            u.end = end;
-        }
-        _ => out.push(Utt::new(spk, text, start, end)),
-    }
-}
-
 impl Handler {
-    fn flush(&mut self, sink: &EventSink) {
-        if !self.pending.is_empty() {
-            sink.final_(std::mem::take(&mut self.pending));
-        }
-    }
-
     fn on_tokens(&mut self, v: &Value, sink: &EventSink) {
         let mut interim = vec![];
         for t in v["tokens"].as_array().into_iter().flatten() {
             let text = t["text"].as_str().unwrap_or_default();
             if text == "<end>" || text == "<fin>" {
-                self.flush(sink);
+                self.phrases.flush(sink);
                 continue;
             }
             let status = t["translation_status"].as_str().unwrap_or("none");
@@ -234,24 +213,12 @@ impl Handler {
             let start = t["start_ms"].as_f64().unwrap_or(0.0) / 1000.0;
             let end = t["end_ms"].as_f64().map(|e| e / 1000.0).unwrap_or(start);
             if t["is_final"].as_bool().unwrap_or(false) {
-                // A new speaker ends the previous one's phrase.
-                if self.pending.last().is_some_and(|u| u.speaker != spk) {
-                    self.flush(sink);
-                }
-                push_token(&mut self.pending, spk, text, start, end);
-                if ends_sentence(text) {
-                    self.flush(sink);
-                }
+                self.phrases.push(sink, spk, text, start, end);
             } else {
-                push_token(&mut interim, spk, text, start, end);
+                append(&mut interim, spk, text, start, end);
             }
         }
-        let mut shown = self.pending.clone();
-        for u in interim {
-            let (spk, text, start, end) = (u.speaker, u.text, u.start, u.end);
-            push_token(&mut shown, spk, &text, start, end);
-        }
-        sink.interim(shown);
+        sink.interim(self.phrases.with(interim));
     }
 }
 
@@ -276,7 +243,7 @@ impl WsHandler for Handler {
         }
         self.on_tokens(&v, sink);
         if v["finished"].as_bool().unwrap_or(false) {
-            self.flush(sink);
+            self.phrases.flush(sink);
             sink.interim(vec![]);
             self.finished = true;
             return Ok(Flow::Done);

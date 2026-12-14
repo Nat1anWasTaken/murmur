@@ -48,6 +48,7 @@
         <li><a href="#system-audio">System audio</a></li>
         <li><a href="#command-line">Command line</a></li>
         <li><a href="#mcp-server">MCP server</a></li>
+        <li><a href="#agent-skill">Agent skill</a></li>
         <li><a href="#configuration">Configuration</a></li>
       </ul>
     </li>
@@ -176,7 +177,9 @@ While murmur is open, you can drive it from another terminal or a script. These 
 mur status                    # recording state, provider, device, word count, speakers
 mur start                     # start recording; mur stop stops it
 mur transcript                # print the transcript (--format markdown|json, --no-timestamps)
+mur transcript --last 5m      # only what was said in the last five minutes
 mur transcript --follow       # keep printing new text as it's transcribed, until Ctrl+C
+mur transcript --json --from-segment 12 --wait 30s   # wait for new segments, then exit
 mur transcript -f --json      # the same as JSON Lines, one segment per line
 mur rename-speaker 0 Alice    # speaker ids come from mur status
 mur clear                     # refuses unsaved text unless --force is given
@@ -202,7 +205,18 @@ claude mcp add --transport http murmur http://127.0.0.1:7337/mcp   # HTTP, with 
 claude mcp add murmur -- mur mcp                                    # stdio
 ```
 
-Tools: `get_status`, `get_transcript` (text, Markdown, or JSON with `from_segment` for reading only what's new), `start_recording`, `stop_recording`, `clear_transcript` (refuses unsaved text unless `force` is set) and `rename_speaker`. Turn off **Allow control** to keep agents read-only. The HTTP server listens on 127.0.0.1 only and rejects requests whose `Host` isn't a loopback name, so web pages can't reach it. When an agent starts or stops a recording, the window shows a notice.
+Tools: `get_status`, `get_transcript` (text, Markdown, or JSON; `last_seconds` for only the recent part, `from_segment` for only what's new, and `wait_seconds` to wait for it), `start_recording`, `stop_recording`, `clear_transcript` (refuses unsaved text unless `force` is set) and `rename_speaker`. Turn off **Allow control** to keep agents read-only. The HTTP server listens on 127.0.0.1 only and rejects requests whose `Host` isn't a loopback name, so web pages can't reach it. When an agent starts or stops a recording, the window shows a notice.
+
+### Agent skill
+
+The repository ships an [agent skill](skills/murmur/SKILL.md) that teaches coding agents (Claude Code, Codex, Cursor and [others](https://skills.sh)) to answer questions about the live transcript: it uses murmur's MCP tools when they're connected and the `mur` commands when they aren't. Install it with:
+
+```sh
+mur skill install                       # asks which agents, and project or global
+mur skill install -g -a claude-code -y  # options go to `npx skills add`
+```
+
+This runs `npx skills add Nat1anWasTaken/murmur#v<version> --skill murmur`, so it needs Node.js, and installs the skill from the release that matches your `mur`. `--ref main` installs the latest one instead. You can also run `npx skills add Nat1anWasTaken/murmur` yourself, or `mur skill show` to print the skill.
 
 ### Configuration
 

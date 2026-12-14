@@ -1,15 +1,18 @@
 //! Speech-to-text providers.
 
 pub mod assemblyai;
+pub mod azure;
 pub mod cartesia;
 pub mod chunked;
 pub mod deepgram;
 pub mod demo;
 pub mod elevenlabs;
 pub mod gladia;
+pub mod google;
 pub mod languages;
 pub mod mistral;
 pub mod openai;
+pub mod openai_compat;
 pub mod openrouter;
 pub mod phrases;
 pub mod revai;
@@ -150,7 +153,11 @@ pub fn registry(demo: bool) -> Vec<Arc<dyn Provider>> {
         Arc::new(cartesia::Cartesia),
         Arc::new(openai::OpenAi),
         Arc::new(openrouter::OpenRouter),
+        Arc::new(google::Gemini),
+        Arc::new(google::GoogleCloud),
+        Arc::new(azure::Azure),
     ];
+    v.extend(openai_compat::specs().into_iter().map(|s| Arc::new(openai_compat::Compat(s)) as Arc<dyn Provider>));
     if demo {
         v.insert(0, Arc::new(demo::Demo));
     }

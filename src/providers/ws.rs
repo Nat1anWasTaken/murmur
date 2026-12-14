@@ -15,6 +15,7 @@ use super::{AudioRx, EventSink, http_error};
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[derive(Debug)]
 pub enum Flow {
     Continue,
     Done,

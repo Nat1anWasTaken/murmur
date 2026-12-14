@@ -4,10 +4,14 @@ pub mod assemblyai;
 pub mod chunked;
 pub mod deepgram;
 pub mod demo;
+pub mod elevenlabs;
+pub mod gladia;
 pub mod languages;
 pub mod openai;
 pub mod openrouter;
+pub mod revai;
 pub mod schema;
+pub mod soniox;
 pub mod speechmatics;
 pub mod vad;
 pub mod ws;
@@ -133,6 +137,10 @@ pub fn registry(demo: bool) -> Vec<Arc<dyn Provider>> {
         Arc::new(deepgram::Deepgram),
         Arc::new(assemblyai::AssemblyAi),
         Arc::new(speechmatics::Speechmatics),
+        Arc::new(soniox::Soniox),
+        Arc::new(elevenlabs::ElevenLabs),
+        Arc::new(gladia::Gladia),
+        Arc::new(revai::RevAi),
         Arc::new(openai::OpenAi),
         Arc::new(openrouter::OpenRouter),
     ];

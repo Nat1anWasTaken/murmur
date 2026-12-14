@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.3...v0.1.4) - 2026-12-14
+
+### Added
+
+- ship an agent skill, installed with mur skill install
+- *(cli)* read the last minutes and wait for new text, for agents
+
+### Other
+
+- *(skill)* normalize line endings before the CRLF check
+- *(skill)* read the skill's frontmatter by lines, so CRLF checkouts pass
+- add a murmur logo to the README header
+- restructure README on Best-README-Template with a screenshot
+- *(ui)* fold speaker label state into the provider chip
+
 ## [0.1.3](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.2...v0.1.3) - 2026-12-14
 
 ### Added

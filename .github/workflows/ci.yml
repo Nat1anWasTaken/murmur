@@ -103,6 +103,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked system_audio -- --ignored --nocapture
+        env:
+          # VB-CABLE passes no sound on hosted runners (even cable in to cable
+          # out is silent), so Windows checks only that loopback delivers audio.
+          MUR_TEST_SILENT_OUTPUT: ${{ runner.os == 'Windows' && '1' || '' }}
 
   msrv:
     name: MSRV

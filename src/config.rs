@@ -56,8 +56,13 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
         Field::new(
             "device",
             "Input device",
-            "Microphone to record from. To capture system audio, use a loopback device such as BlackHole.",
-            Kind::Select { default: "", options: vec![Choice::new("", "System default")], custom: false, dynamic: Some("devices") },
+            "Microphone to record from, or System audio to transcribe what's playing (a call or a video).",
+            Kind::Select {
+                default: "",
+                options: vec![Choice::new("", "System default"), Choice::new(crate::audio::SYSTEM_AUDIO, crate::audio::SYSTEM_AUDIO_LABEL)],
+                custom: false,
+                dynamic: Some("devices"),
+            },
         )
         .with_effect(Effect::RestartRecording),
         Field::new(

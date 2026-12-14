@@ -67,6 +67,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  system-audio:
+    name: System audio (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      # A virtual sound card: PulseAudio's null sink, Background Music or VB-CABLE.
+      - uses: LABSN/sound-ci-helpers@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked system_audio -- --ignored --nocapture
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest

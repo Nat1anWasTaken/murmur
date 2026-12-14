@@ -463,6 +463,9 @@ impl App {
             return d.clone();
         }
         let d = self.cfg.device();
+        if d == audio::SYSTEM_AUDIO {
+            return audio::SYSTEM_AUDIO_LABEL.into();
+        }
         if d.is_empty() { self.default_device.clone().unwrap_or_else(|| "System default".into()) } else { d }
     }
 
@@ -981,7 +984,7 @@ impl App {
 
     fn pick_device(&mut self) {
         self.refresh_devices();
-        let mut items = vec![Choice::new("", "System default")];
+        let mut items = vec![Choice::new("", "System default"), Choice::new(audio::SYSTEM_AUDIO, audio::SYSTEM_AUDIO_LABEL)];
         items.extend(self.devices.iter().map(|d| Choice::same(d)));
         self.open_picker("Input device", items, PickerKind::Device, self.cfg.device(), false, false);
     }

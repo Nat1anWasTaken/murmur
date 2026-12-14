@@ -87,7 +87,7 @@ Settings live in `~/.config/murmur/config.toml` (or `$XDG_CONFIG_HOME/murmur/con
 ```toml
 [general]
 provider = "deepgram"
-device = ""                       # empty = system default
+device = ""                       # empty = system default, "@system" = system audio
 save_dir = "~/Documents/Transcripts"
 export_format = "md"
 show_timestamps = true
@@ -107,18 +107,22 @@ allow_control = true
 
 Logs go to `~/.config/murmur/murmur.log` (set `MURMUR_LOG=mur=debug` for more detail).
 
-To transcribe system audio (a call or a video), route it through a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
+To transcribe system audio (a call or a video), press `d` and pick **System audio**. It records whatever plays on your default output, with no extra drivers:
+
+- **macOS** 14.6 or later. The first recording asks to let your terminal app record system audio; if you denied it, enable it in System Settings → Privacy & Security → Screen & System Audio Recording. On older macOS, use a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
+- **Windows** uses WASAPI loopback.
+- **Linux** records the default sink's monitor through PulseAudio or PipeWire (with `pipewire-pulse`). Monitor sources also appear in the device list, so you can pick another output's.
 
 ## Development
 
 ```sh
 cargo test                  # unit tests (message parsing, VAD, resampler, transcript, config, UI wrapping)
-cargo test -- --ignored     # network check against Deepgram's handshake
+cargo test -- --ignored     # network check against Deepgram's handshake, and system audio capture (plays a tone)
 cargo run -- --demo
 cargo run -- mcp --demo     # MCP over stdio with the scripted conversation
 ```
 
-CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests and a release build on Linux, macOS and Windows, a check on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and `cargo package`.
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests and a release build on Linux, macOS and Windows, system audio capture against a virtual sound card on each of them, a check on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and `cargo package`.
 
 Releases are automated with [release-plz](https://release-plz.dev). Every push to `main` updates a release PR that bumps the version and writes `CHANGELOG.md` from the [conventional commit](https://www.conventionalcommits.org) messages since the last release. Merging that PR publishes the new version to crates.io through Trusted Publishing, then tags `vX.Y.Z` and creates a GitHub release.
 

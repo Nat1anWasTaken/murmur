@@ -9,7 +9,7 @@ repository = "https://github.com/Nat1anWasTaken/murmur"
 readme = "README.md"
 keywords = ["transcription", "speech-to-text", "tui", "terminal", "diarization"]
 categories = ["command-line-utilities", "multimedia::audio"]
-include = ["src/**/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src/**/*", "skills/**/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [[bin]]
 name = "mur"

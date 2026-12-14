@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -31,15 +32,22 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::{Client, Command, Control, Format, Reply};
+use crate::control::{Caller, Client, Command, Control, Format, Reply, wait_for_new};
 
 pub const PATH: &str = "/mcp";
 
-const INSTRUCTIONS: &str = "murmur transcribes speech from a microphone in real time. \
+const INSTRUCTIONS: &str = "murmur transcribes speech from a microphone or system audio in real time. \
 Call get_status to see whether it's recording and how much has been transcribed. \
+For questions about what was just said, call get_transcript with last_seconds (for example 300 for \
+the last five minutes) instead of reading everything. \
 To follow a live transcript, call get_transcript with format \"json\" and pass the returned \
-next_segment as from_segment on the next call, so you only get new text. \
-Speaker ids (speaker_id) stay the same for a whole transcript; rename_speaker gives one a name.";
+next_segment as from_segment on the next call, so you only get new text; add wait_seconds to wait \
+for that text instead of polling. \
+Speaker ids (speaker_id) stay the same for a whole transcript; rename_speaker gives one a name. \
+Speech recognition can mishear names, numbers and jargon.";
+
+/// The longest `wait_seconds` honored, to stay under clients' tool timeouts.
+const MAX_WAIT_SECS: f64 = 300.0;
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct TranscriptArgs {
@@ -50,10 +58,19 @@ pub struct TranscriptArgs {
     /// the user's Timestamps setting.
     #[serde(default)]
     pub timestamps: Option<bool>,
-    /// JSON only: return segments starting at this index. Pass the
-    /// `next_segment` of the previous reply to get only new segments.
+    /// Return segments starting at this index. Pass the `next_segment` of
+    /// the previous JSON reply to get only new segments.
     #[serde(default)]
     pub from_segment: usize,
+    /// Only segments that end in the last this many seconds of recording,
+    /// such as 300 for the last five minutes.
+    #[serde(default)]
+    pub last_seconds: Option<f64>,
+    /// First wait up to this many seconds (at most 300) until there is a
+    /// segment at from_segment or later. Returns sooner when one arrives or
+    /// when nothing is recording. Use it to follow a recording without polling.
+    #[serde(default)]
+    pub wait_seconds: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -79,6 +96,15 @@ pub struct Server {
     allow_control: Arc<AtomicBool>,
     #[allow(dead_code, reason = "read by the tool_handler macro")]
     tool_router: ToolRouter<Self>,
+}
+
+struct McpCaller(Control);
+
+impl Caller for McpCaller {
+    fn call(&mut self, command: Command) -> impl Future<Output = Reply> + Send {
+        let control = self.0.clone();
+        async move { control.call(Client::Mcp, command).await }
+    }
 }
 
 fn reply(r: Reply) -> Result<CallToolResult, ErrorData> {
@@ -110,9 +136,16 @@ impl Server {
         reply(self.control.call(Client::Mcp, Command::Status).await)
     }
 
-    #[tool(description = "The transcript so far. Use format \"json\" with from_segment to follow a live recording incrementally.")]
+    #[tool(description = "The transcript so far. last_seconds limits it to what was said recently. Use format \"json\" with \
+                          from_segment, and optionally wait_seconds, to follow a live recording incrementally.")]
     async fn get_transcript(&self, Parameters(a): Parameters<TranscriptArgs>) -> Result<CallToolResult, ErrorData> {
-        let command = Command::Transcript { format: a.format, timestamps: a.timestamps, from_segment: a.from_segment };
+        if let Some(wait) = a.wait_seconds.filter(|w| w.is_finite() && *w > 0.0) {
+            let wait = Duration::from_secs_f64(wait.min(MAX_WAIT_SECS));
+            if let Err(e) = wait_for_new(&mut McpCaller(self.control.clone()), a.from_segment, wait).await {
+                return reply(Err(e));
+            }
+        }
+        let command = Command::Transcript { format: a.format, timestamps: a.timestamps, from_segment: a.from_segment, last_secs: a.last_seconds };
         reply(self.control.call(Client::Mcp, command).await)
     }
 

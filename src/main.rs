@@ -8,6 +8,7 @@ mod input;
 mod ipc;
 mod mcp;
 mod providers;
+mod skill;
 mod transcript;
 mod ui;
 
@@ -32,6 +33,7 @@ fn help() -> String {
 Usage: mur [--demo]
        mur <command> [options]
        mur mcp [--demo]
+       mur skill install [options] | show
 
   --demo        Use a scripted conversation (no API key, no mic)
   -h, --help    Show this help
@@ -43,6 +45,9 @@ Run `mur <command> --help` for its options.
 
   mcp           Run as an MCP server for AI agents. See `mur mcp --help` for
                 how to connect an agent, the tools, and the HTTP option.
+  skill         The murmur agent skill, which teaches agents to read the
+                transcript: `mur skill install` installs it with `npx skills`
+                (needs Node.js), `mur skill show` prints it.
 
 Settings, including API keys, are stored in ~/.config/murmur/config.toml
 (or $XDG_CONFIG_HOME/murmur). Press , inside the app to edit them.",
@@ -109,6 +114,9 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| cli::is_command(a)) {
         std::process::exit(cli::run(&args).await);
+    }
+    if args.first().is_some_and(|a| a == "skill") {
+        std::process::exit(skill::run(&args[1..]));
     }
     let mut demo = false;
     let mcp_mode = args.first().is_some_and(|a| a == "mcp");

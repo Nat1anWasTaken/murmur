@@ -1,7 +1,19 @@
 [package]
-name = "murmur"
+name = "murmur-tui"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "Real-time speech-to-text transcription in your terminal, with speaker labels"
+license = "MIT"
+repository = "https://github.com/Nat1anWasTaken/murmur"
+readme = "README.md"
+keywords = ["transcription", "speech-to-text", "tui", "terminal", "diarization"]
+categories = ["command-line-utilities", "multimedia::audio"]
+include = ["src/**/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[[bin]]
+name = "mur"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"

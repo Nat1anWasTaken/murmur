@@ -1,5 +1,8 @@
 # murmur
 
+[![CI](https://github.com/Nat1anWasTaken/murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/Nat1anWasTaken/murmur/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/murmur-tui.svg)](https://crates.io/crates/murmur-tui)
+
 Real-time transcription in your terminal. Talk, and the text appears live, with speaker labels when the provider supports them.
 
 ```
@@ -17,10 +20,12 @@ Real-time transcription in your terminal. Talk, and the text appears live, with 
 ## Install
 
 ```sh
-cargo install --path .
+cargo install murmur-tui        # or, from a checkout: cargo install --path .
 ```
 
-Then run `murmur`. To try the interface without an API key or microphone, run `murmur --demo`.
+The crate is published as `murmur-tui` (`murmur` was taken on crates.io); the command it installs is `mur`. Then run `mur`. To try the interface without an API key or microphone, run `mur --demo`.
+
+On Linux, building needs the ALSA headers: `sudo apt install libasound2-dev pkg-config` (Debian/Ubuntu) or `sudo dnf install alsa-lib-devel` (Fedora).
 
 On macOS the first recording asks for microphone access for your terminal app. If you denied it, enable it in System Settings → Privacy & Security → Microphone.
 
@@ -75,7 +80,7 @@ diarize = true
 keyterms = ["Kubernetes", "murmur"]
 ```
 
-Logs go to `~/.config/murmur/murmur.log` (set `MURMUR_LOG=murmur=debug` for more detail).
+Logs go to `~/.config/murmur/murmur.log` (set `MURMUR_LOG=mur=debug` for more detail).
 
 To transcribe system audio (a call or a video), route it through a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
 
@@ -86,5 +91,9 @@ cargo test                  # unit tests (message parsing, VAD, resampler, trans
 cargo test -- --ignored     # network check against Deepgram's handshake
 cargo run -- --demo
 ```
+
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests and a release build on Linux, macOS and Windows, a check on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and `cargo package`.
+
+Releases are automated with [release-plz](https://release-plz.dev). Every push to `main` updates a release PR that bumps the version and writes `CHANGELOG.md` from the [conventional commit](https://www.conventionalcommits.org) messages since the last release. Merging that PR publishes the new version to crates.io through Trusted Publishing, then tags `vX.Y.Z` and creates a GitHub release.
 
 Each provider implements the `Provider` trait in `src/providers/` and describes its settings as a schema, so the settings screen renders it without provider-specific UI code.

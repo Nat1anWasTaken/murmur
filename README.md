@@ -79,6 +79,8 @@ Everything is clickable: header chips, footer buttons, settings rows and dialog 
 
 Settings has a page for General, one per provider under **Providers**, and one per feature under **Features**. ↑↓ moves between fields, Enter edits (or opens a list you can filter by typing), ←/→ changes toggles, numbers and lists, Tab or 1–9 switches pages, `t` tests the API key and `v` shows keys. You can paste a key straight onto the API key row. Changes save immediately.
 
+**General → Chinese script** converts Chinese text to Traditional or Simplified characters as it arrives, whichever the provider returns, so the screen, copies, saved files and MCP output all agree. The Taiwan, Hong Kong and Mainland options also adjust wording (软件 → 軟體). Switching it converts the transcript you already have. Leave it off for Japanese, since kanji would be converted too.
+
 ## MCP server
 
 murmur can act as an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude Code, Claude Desktop, Cursor, …) can follow a meeting as it's transcribed, start and stop recording, and name speakers. There are two ways to connect:
@@ -110,6 +112,7 @@ device = ""                       # empty = system default
 save_dir = "~/Documents/Transcripts"
 export_format = "md"
 show_timestamps = true
+chinese = "off"                   # off, zh-hant, zh-tw, zh-hk, zh-hans or zh-cn
 
 [providers.deepgram]
 api_key = "..."

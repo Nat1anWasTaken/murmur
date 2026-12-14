@@ -267,13 +267,15 @@ pub fn ctrl_c(k: &KeyEvent) -> bool {
 
 impl App {
     pub fn new(cfg: Config, reg: Registry, demo: bool, events: mpsc::UnboundedSender<AppEvent>, provider_tx: providers::EventTx) -> Self {
+        let mut transcript = Transcript::default();
+        transcript.set_chinese(cfg.chinese());
         Self {
             cfg,
             providers: reg.providers,
             features: reg.features,
             feature_ctx: None,
             demo,
-            transcript: Transcript::default(),
+            transcript,
             rec: Rec::Idle,
             session: None,
             next_session: 1,
@@ -1065,6 +1067,9 @@ impl App {
         match scope {
             Scope::General => {
                 self.cfg.general.insert(key.into(), v);
+                if key == "chinese" {
+                    self.transcript.set_chinese(self.cfg.chinese());
+                }
             }
             Scope::Provider(id) => {
                 let p = self.provider_by_id(id);
@@ -1804,6 +1809,16 @@ mod tests {
         assert!(a.cache.is_some(), "no effect declared");
         a.set_value(&Scope::General, "show_timestamps", false.into());
         assert!(a.cache.is_none(), "Rerender clears the cache");
+    }
+
+    #[test]
+    fn chinese_setting_converts_transcript() {
+        let mut a = app();
+        a.transcript.push(vec![providers::Utt::new(None, "简体中文", 0.0, 1.0)]);
+        a.set_value(&Scope::General, "chinese", "zh-hant".into());
+        assert_eq!(a.transcript.segments[0].text, "簡體中文");
+        a.transcript.push(vec![providers::Utt::new(None, "后来", 1.0, 2.0)]);
+        assert_eq!(a.transcript.segments[1].text, "後來");
     }
 
     fn cmd(a: &mut App, c: Command) -> control::Reply {

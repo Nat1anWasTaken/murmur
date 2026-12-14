@@ -50,6 +50,8 @@ pub struct Capture {
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     pub device: String,
+    /// The requested device wasn't found, so the default one is recording.
+    pub fell_back: bool,
 }
 
 impl Capture {
@@ -58,6 +60,7 @@ impl Capture {
     pub fn start(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String>>();
+        let wanted = device;
         let device = device.to_string();
         // cpal streams aren't Send on every platform, so the stream lives on its own thread.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
@@ -76,7 +79,8 @@ impl Capture {
             level.set(0.0);
         })?;
         let name = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
-        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name })
+        let fell_back = !wanted.is_empty() && wanted != SYSTEM_AUDIO && name != wanted;
+        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name, fell_back })
     }
 }
 

@@ -593,6 +593,9 @@ impl App {
         } else {
             (None, Some(tx))
         };
+        if let Some(c) = capture.as_ref().filter(|c| c.fell_back) {
+            self.toast_err(format!("\"{}\" isn't available; recording from {}", self.cfg.device(), c.device));
+        }
         self.capture_device = capture.as_ref().map(|c| c.device.clone());
         let id = self.next_session;
         self.next_session += 1;

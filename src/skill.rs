@@ -197,7 +197,8 @@ mod tests {
             let mut lines = md.lines();
             lines.next() == Some("---") && lines.take_while(|l| *l != "---").any(|l| l == format!("name: {NAME}"))
         };
-        assert!(names(SKILL_MD), "frontmatter names the skill {NAME}");
-        assert!(names(&SKILL_MD.replace('\n', "\r\n")), "with CRLF line endings too");
+        let lf = SKILL_MD.replace("\r\n", "\n");
+        assert!(names(&lf), "frontmatter names the skill {NAME}");
+        assert!(names(&lf.replace('\n', "\r\n")), "with CRLF line endings too");
     }
 }

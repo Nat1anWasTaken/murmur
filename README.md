@@ -109,7 +109,7 @@ Logs go to `~/.config/murmur/murmur.log` (set `MURMUR_LOG=mur=debug` for more de
 
 To transcribe system audio (a call or a video), press `d` and pick **System audio**. It records whatever plays on your default output, with no extra drivers:
 
-- **macOS** 14.6 or later. The first recording asks to let your terminal app record system audio; if you denied it, enable it in System Settings → Privacy & Security → Screen & System Audio Recording. On older macOS, use a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
+- **macOS** 14.6 or later. The first recording asks to let your terminal app record system audio; if you denied it, enable it in System Settings → Privacy & Security → Screen & System Audio Recording. If the output is a headset that is also your microphone (one device for both), switch the output to another device first. On older macOS, use a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
 - **Windows** uses WASAPI loopback.
 - **Linux** records the default sink's monitor through PulseAudio or PipeWire (with `pipewire-pulse`). Monitor sources also appear in the device list, so you can pick another output's.
 

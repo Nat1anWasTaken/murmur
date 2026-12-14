@@ -119,6 +119,14 @@ fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: 
     // On macOS and Windows, cpal turns an input stream on an output device
     // into a loopback capture (a process tap or WASAPI loopback).
     let dev = host.default_output_device().context("no output device to record from")?;
+    // cpal 0.18 records a device's own input when it has one, so a headset
+    // that is both speaker and mic would record the mic, not what's playing.
+    #[cfg(target_os = "macos")]
+    if dev.supported_input_configs().is_ok_and(|mut c| c.next().is_some()) {
+        anyhow::bail!(
+            "can't record system audio from \"{dev}\": it is also a microphone, so it would record that instead. Switch the output to another device"
+        );
+    }
     let name = format!("System audio ({dev})");
     let cfg = dev.default_output_config().with_context(|| format!("can't read the format of \"{dev}\""))?;
     let hint = if cfg!(target_os = "macos") {
@@ -167,6 +175,8 @@ fn start(
         SampleFormat::F64 => build::<f64>(dev, config, rate, tx, level),
         SampleFormat::I8 => build::<i8>(dev, config, rate, tx, level),
         SampleFormat::U8 => build::<u8>(dev, config, rate, tx, level),
+        SampleFormat::I24 => build::<cpal::I24>(dev, config, rate, tx, level),
+        SampleFormat::U24 => build::<cpal::U24>(dev, config, rate, tx, level),
         other => Err(anyhow!("unsupported sample format {other:?}")),
     }?;
     stream.play().with_context(|| format!("can't start \"{name}\""))?;
@@ -367,5 +377,8 @@ mod tests {
     fn sample_conversion() {
         assert_eq!(f32::from_sample(0i16), 0.0);
         let _ = i16::EQUILIBRIUM;
+        // 24-bit samples (PulseAudio monitors can use them) scale to full range.
+        assert!((f32::from_sample(cpal::I24::new(8_388_607).unwrap()) - 1.0).abs() < 1e-3);
+        assert!((f32::from_sample(cpal::U24::new(0).unwrap()) + 1.0).abs() < 1e-3);
     }
 }

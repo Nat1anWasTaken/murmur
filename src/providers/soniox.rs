@@ -11,7 +11,7 @@ use super::languages::ISO;
 use super::phrases::{Phrases, append};
 use super::schema::{Choice, Field, get_bool, get_int, get_list, get_str};
 use super::ws::{self, Flow, WsHandler, json_msg};
-use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
+use super::{AudioRx, EventSink, Provider, Settings, api_key, check, http, pcm_bytes};
 
 pub struct Soniox;
 
@@ -255,7 +255,7 @@ impl WsHandler for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::ProviderEvent;
+    use crate::providers::{ProviderEvent, Utt};
 
     fn events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<(u64, ProviderEvent)>) -> (Vec<Utt>, Vec<Utt>) {
         let (mut finals, mut interim) = (vec![], vec![]);

@@ -11,7 +11,7 @@ use super::languages::ISO;
 use super::schema::{Choice, Field, Kind, get_int, get_str};
 use super::vad::Chunker;
 use super::ws::{self, Flow, WsHandler, json_msg};
-use super::{AudioRx, Diarization, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
+use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
 
 pub struct OpenAi;
 
@@ -137,10 +137,6 @@ impl Provider for OpenAi {
     fn summary(&self, s: &Settings) -> String {
         let lang = get_str(s, "language");
         format!("{} · {}", get_str(s, "model"), if lang.is_empty() { "auto" } else { &lang })
-    }
-
-    fn diarization(&self, _s: &Settings) -> Diarization {
-        Diarization::Unsupported
     }
 
     async fn test_key(&self, s: &Settings) -> Result<String> {

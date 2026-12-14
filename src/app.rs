@@ -340,8 +340,8 @@ impl App {
 
     pub fn has_key(&self, p: &dyn Provider) -> bool {
         match p.env_var() {
-            Some(env) => providers::key_from(&self.cfg.settings(p.id()), env).is_some(),
-            None => true,
+            Some(env) if p.key_required() => providers::key_from(&self.cfg.settings(p.id()), env).is_some(),
+            _ => true,
         }
     }
 
@@ -377,7 +377,7 @@ impl App {
     /// provider that has settings, then each feature.
     pub fn sections(&self) -> Vec<Scope> {
         let mut v = vec![Scope::General];
-        v.extend(self.providers.iter().filter(|p| p.env_var().is_some()).map(|p| Scope::Provider(p.id().into())));
+        v.extend(self.providers.iter().filter(|p| p.mode() != providers::Mode::Local).map(|p| Scope::Provider(p.id().into())));
         v.extend(self.features.iter().map(|f| Scope::Feature(f.id().into())));
         v
     }
@@ -810,14 +810,9 @@ impl App {
 
     fn toggle_diarization(&mut self) {
         let p = self.provider();
-        let key = match p.id() {
-            "deepgram" => "diarize",
-            "assemblyai" => "speaker_labels",
-            "speechmatics" => "diarization",
-            _ => {
-                self.toast(format!("{} doesn't label speakers in real time", p.name()));
-                return;
-            }
+        let Some(key) = p.speaker_labels_key() else {
+            self.toast(format!("{} doesn't label speakers in real time", p.name()));
+            return;
         };
         let scope = Scope::Provider(p.id().to_string());
         let on = !get_bool(&self.cfg.settings(p.id()), key);
@@ -1739,11 +1734,12 @@ mod tests {
                 Nav::Page { scope, nested, .. } => format!("{}{scope:?}", if *nested { "  " } else { "" }),
             })
             .collect();
+        let n = a.providers.iter().filter(|p| p.mode() != providers::Mode::Local).count();
         assert_eq!(labels[0], "General");
         assert_eq!(labels[1], "[Providers]");
-        assert!(labels[2..7].iter().all(|l| l.starts_with("  Provider(")), "{labels:?}");
-        assert_eq!(labels[7], "[Features]");
-        assert_eq!(labels[8], "  Feature(\"mcp\")");
+        assert!(labels[2..2 + n].iter().all(|l| l.starts_with("  Provider(")), "{labels:?}");
+        assert_eq!(labels[2 + n], "[Features]");
+        assert_eq!(labels[3 + n], "  Feature(\"mcp\")");
         // Page indexes line up with sections(), which Tab and the number keys use.
         for n in &nav {
             if let Nav::Page { scope, index, .. } = n {

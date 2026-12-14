@@ -34,27 +34,56 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     draw_hint(f, app, hint);
 }
 
+/// One line of the sidebar.
+enum Row {
+    Blank,
+    Group(&'static str),
+    Page { scope: Scope, index: usize, nested: bool },
+}
+
 /// The sidebar: General, then providers and features in their own groups.
+/// It scrolls to keep the selected page in view when the list is long.
 fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
     let tab = app.settings.as_ref().map(|s| s.tab).unwrap_or(0);
     let active = app.cfg.provider_id();
-    let mut y = r.y + 1;
+    let mut rows = vec![];
     for entry in app.nav() {
-        let (scope, index, nested) = match entry {
-            Nav::Group(name) => {
-                y += 1;
-                if y < r.bottom() {
-                    let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
-                    f.buffer_mut().set_string(r.x + 2, y, name.to_uppercase(), style);
-                }
+        match entry {
+            Nav::Group(name) => rows.extend([Row::Blank, Row::Group(name)]),
+            Nav::Page { scope, index, nested } => rows.push(Row::Page { scope, index, nested }),
+        }
+    }
+    let legend_h = 3u16;
+    let top = r.y + 1;
+    let fits = rows.len() as u16 + legend_h < r.height;
+    let avail = r.height.saturating_sub(1 + if fits { legend_h } else { 2 }) as usize;
+    let selected = rows.iter().position(|row| matches!(row, Row::Page { index, .. } if *index == tab)).unwrap_or(0);
+    // Keep the selection with a line of context below it, and its group
+    // title above it when scrolled to the top of a group.
+    let offset = if rows.len() <= avail { 0 } else { (selected + 2).saturating_sub(avail).min(rows.len() - avail) };
+    let mut y = top;
+    for (i, row) in rows.iter().enumerate().skip(offset).take(avail) {
+        let more_above = i == offset && offset > 0;
+        let more_below = i + 1 == offset + avail && i + 1 < rows.len();
+        if more_above || more_below {
+            let arrow = if more_above { "  ↑ more" } else { "  ↓ more" };
+            f.buffer_mut().set_string(r.x, y, arrow, Style::new().fg(DIM));
+            y += 1;
+            continue;
+        }
+        let (scope, index, nested) = match row {
+            Row::Blank => {
                 y += 1;
                 continue;
             }
-            Nav::Page { scope, index, nested } => (scope, index, nested),
+            Row::Group(name) => {
+                let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+                f.buffer_mut().set_string(r.x + 2, y, name.to_uppercase(), style);
+                y += 1;
+                continue;
+            }
+            Row::Page { scope, index, nested } => (scope, *index, *nested),
         };
-        if y >= r.bottom() {
-            break;
-        }
         let row = Rect::new(r.x, y, r.width, 1);
         let selected = index == tab;
         let hover = is_hover(app, row);
@@ -65,7 +94,7 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
         } else {
             Color::Reset
         };
-        let (name, marker) = match &scope {
+        let (name, marker) = match scope {
             Scope::General => ("General", None),
             Scope::Provider(id) => {
                 let p = app.provider_by_id(id).unwrap();
@@ -109,8 +138,8 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
         app.hits.add(row, Action::Tab(index));
         y += 1;
     }
-    let legend_y = r.bottom().saturating_sub(2);
-    if legend_y > y {
+    if fits {
+        let legend_y = r.bottom().saturating_sub(2);
         f.buffer_mut().set_line(
             r.x + 2,
             legend_y,
@@ -212,7 +241,7 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
                 crate::providers::Diarization::Unsupported => " · no speaker labels",
                 _ => " · speaker labels supported",
             };
-            (p.name().to_string(), format!("Streaming speech to text{diar}"))
+            (p.name().to_string(), format!("{}{diar}", p.mode().describe()))
         }
         Scope::Feature(id) => {
             let ft = app.feature_by_id(id).unwrap();

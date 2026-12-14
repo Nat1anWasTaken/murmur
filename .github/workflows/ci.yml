@@ -72,7 +72,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Hosted macOS VMs can't grant system audio recording permission, so a
     # failure there is informational; the process tap is tested on real Macs.
-    continue-on-error: ${{ runner.os == 'macOS' }}
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:

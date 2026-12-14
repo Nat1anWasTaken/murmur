@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::app::fmt_num;
-use crate::control::{Command, Format, Segments};
+use crate::control::{Command, Format, Segments, parse_duration, wait_for_new};
 use crate::ipc::{self, ConnectError, Connection};
 use crate::transcript::{ExportStream, clock};
 
@@ -39,10 +39,16 @@ Print the transcript of the open murmur window.
   --timestamps       Start each paragraph with its time
   --no-timestamps    Leave the times out
                      (without either, murmur's Timestamps setting decides)
+  --last DURATION    Only what was said in the last DURATION of recording,
+                     such as 90s, 5m or 1h30m
+  --from-segment N   Start at segment N. JSON replies give the next one to
+                     ask for as next_segment.
+  --wait DURATION    First wait until there's text from --from-segment on,
+                     or DURATION passes, or recording stops. For following
+                     a recording with a command that exits.
   -f, --follow       Keep printing new text as it's transcribed, until
                      Ctrl+C or the window closes. With json, prints one
-                     segment per line (JSON Lines).
-  --from-segment N   Start at segment N (with json or --follow)";
+                     segment per line (JSON Lines).";
 
 const START_HELP: &str = "Usage: mur start
 
@@ -73,10 +79,16 @@ enum Parsed {
     Status,
     /// Send the command and print its reply as it is.
     Once(Command),
+    /// `mur transcript`, after waiting for new text if `wait` is set.
+    Transcript {
+        command: Command,
+        wait: Option<Duration>,
+    },
     Follow {
         format: Format,
         timestamps: Option<bool>,
         from_segment: usize,
+        last_secs: Option<f64>,
     },
 }
 
@@ -124,6 +136,8 @@ fn parse_transcript(args: &[String]) -> Result<Parsed, String> {
     let mut timestamps = None;
     let mut follow = false;
     let mut from = None;
+    let mut last = None;
+    let mut wait = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (flag, inline) = match a.split_once('=') {
@@ -144,18 +158,26 @@ fn parse_transcript(args: &[String]) -> Result<Parsed, String> {
                 let v = value()?;
                 from = Some(v.parse::<usize>().map_err(|_| format!("--from-segment needs a number, not {v}"))?);
             }
+            "--last" | "--wait" => {
+                let v = value()?;
+                let d = parse_duration(&v).ok_or(format!("{flag} needs a duration such as 90s, 5m or 1h, not {v}"))?;
+                if flag == "--last" {
+                    last = Some(d.as_secs_f64());
+                } else {
+                    wait = Some(d);
+                }
+            }
             other => return Err(format!("unknown argument for `mur transcript`: {other}")),
         }
     }
-    if from.is_some() && !follow && format != Format::Json {
-        return Err("--from-segment works with --format json or --follow".into());
-    }
     let from_segment = from.unwrap_or(0);
-    Ok(if follow {
-        Parsed::Follow { format, timestamps, from_segment }
-    } else {
-        Parsed::Once(Command::Transcript { format, timestamps, from_segment })
-    })
+    if follow {
+        if wait.is_some() {
+            return Err("--wait and --follow don't go together: --follow already waits".into());
+        }
+        return Ok(Parsed::Follow { format, timestamps, from_segment, last_secs: last });
+    }
+    Ok(Parsed::Transcript { command: Command::Transcript { format, timestamps, from_segment, last_secs: last }, wait })
 }
 
 /// Runs `mur <command> ...` and returns the exit code.
@@ -197,13 +219,36 @@ pub async fn run(args: &[String]) -> i32 {
             },
             Err(code) => code,
         },
-        Parsed::Once(command) => match call(&mut conn, &command).await {
-            Ok(text) if text.is_empty() => {
-                if matches!(command, Command::Transcript { .. }) {
-                    eprintln!("mur: the transcript is empty.");
-                }
-                0
+        Parsed::Transcript { command, wait } => {
+            if let (Some(wait), Command::Transcript { from_segment, .. }) = (wait, &command)
+                && let Err(e) = wait_for_new(&mut conn, *from_segment, wait).await
+            {
+                eprintln!("mur: {e}");
+                return 1;
             }
+            match call(&mut conn, &command).await {
+                Ok(text) if text.is_empty() => {
+                    if let Command::Transcript { from_segment, last_secs, .. } = command {
+                        match (last_secs, from_segment) {
+                            (Some(_), _) => eprintln!("mur: nothing was transcribed in that time."),
+                            (None, 0) => eprintln!("mur: the transcript is empty."),
+                            (None, n) => eprintln!("mur: nothing from segment {n} on."),
+                        }
+                    }
+                    0
+                }
+                Ok(text) => {
+                    print!("{text}");
+                    if !text.ends_with('\n') {
+                        println!();
+                    }
+                    0
+                }
+                Err(code) => code,
+            }
+        }
+        Parsed::Once(command) => match call(&mut conn, &command).await {
+            Ok(text) if text.is_empty() => 0,
             Ok(text) => {
                 print!("{text}");
                 if !text.ends_with('\n') {
@@ -213,7 +258,24 @@ pub async fn run(args: &[String]) -> i32 {
             }
             Err(code) => code,
         },
-        Parsed::Follow { format, timestamps, from_segment } => follow(&mut conn, format, timestamps, from_segment).await,
+        Parsed::Follow { format, timestamps, from_segment, last_secs } => {
+            let from = match last_secs {
+                // Ask which segment the time starts at, then follow from there.
+                Some(secs) => {
+                    let command = Command::Transcript { format: Format::Json, timestamps: None, from_segment, last_secs: Some(secs) };
+                    match call(&mut conn, &command).await.map(|json| serde_json::from_str::<Segments>(&json)) {
+                        Ok(Ok(page)) => page.segments.first().map(|s| s.index).unwrap_or(page.next_segment),
+                        Ok(Err(e)) => {
+                            eprintln!("mur: unexpected reply from murmur: {e}");
+                            return 1;
+                        }
+                        Err(code) => return code,
+                    }
+                }
+                None => from_segment,
+            };
+            follow(&mut conn, format, timestamps, from).await
+        }
     }
 }
 
@@ -258,7 +320,7 @@ async fn follow_loop(conn: &mut Connection, format: Format, timestamps: bool, mu
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let command = Command::Transcript { format: Format::Json, timestamps: None, from_segment: next };
+        let command = Command::Transcript { format: Format::Json, timestamps: None, from_segment: next, last_secs: None };
         let reply = match conn.call(&command).await {
             Ok(Ok(json)) => json,
             Ok(Err(e)) => {
@@ -357,7 +419,8 @@ fn format_status(v: &Value) -> String {
 /// For `mur --help`.
 pub fn help_lines() -> &'static str {
     "  status          Recording state, provider, device, word count and speakers
-  transcript      Print the transcript; --follow keeps printing new text
+  transcript      Print the transcript, or its last minutes with --last;
+                  --follow keeps printing new text
   start, stop     Start or stop recording
   clear           Delete the transcript (--force if it isn't saved)
   rename-speaker  Give a speaker a name"
@@ -388,13 +451,31 @@ mod tests {
 
     #[test]
     fn transcript_options() {
-        let once = |format, timestamps, from_segment| Ok(Parsed::Once(Command::Transcript { format, timestamps, from_segment }));
+        let once = |format, timestamps, from_segment| {
+            Ok(Parsed::Transcript { command: Command::Transcript { format, timestamps, from_segment, last_secs: None }, wait: None })
+        };
         assert_eq!(p(&["transcript"]), once(Format::Text, None, 0));
         assert_eq!(p(&["transcript", "--format", "markdown", "--no-timestamps"]), once(Format::Markdown, Some(false), 0));
         assert_eq!(p(&["transcript", "--format=json", "--from-segment", "4"]), once(Format::Json, None, 4));
         assert_eq!(p(&["transcript", "--json", "--timestamps"]), once(Format::Json, Some(true), 0));
-        assert_eq!(p(&["transcript", "-f", "--from-segment=2"]), Ok(Parsed::Follow { format: Format::Text, timestamps: None, from_segment: 2 }));
-        assert!(p(&["transcript", "--from-segment", "2"]).is_err(), "text without --follow has no segments");
+        assert_eq!(p(&["transcript", "--from-segment", "2"]), once(Format::Text, None, 2));
+        assert_eq!(
+            p(&["transcript", "-f", "--from-segment=2"]),
+            Ok(Parsed::Follow { format: Format::Text, timestamps: None, from_segment: 2, last_secs: None })
+        );
+        assert_eq!(
+            p(&["transcript", "--last", "5m", "--json", "--from-segment", "7", "--wait=30s"]),
+            Ok(Parsed::Transcript {
+                command: Command::Transcript { format: Format::Json, timestamps: None, from_segment: 7, last_secs: Some(300.0) },
+                wait: Some(Duration::from_secs(30)),
+            })
+        );
+        assert_eq!(
+            p(&["transcript", "-f", "--last", "90"]),
+            Ok(Parsed::Follow { format: Format::Text, timestamps: None, from_segment: 0, last_secs: Some(90.0) })
+        );
+        assert!(p(&["transcript", "-f", "--wait", "5s"]).is_err());
+        assert!(p(&["transcript", "--last", "soon"]).is_err());
         assert!(p(&["transcript", "--format", "html"]).is_err());
         assert!(p(&["transcript", "--format"]).is_err());
     }

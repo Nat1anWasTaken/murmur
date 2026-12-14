@@ -196,6 +196,24 @@ impl Transcript {
         }
         out.trim_end().to_string() + "\n"
     }
+
+    /// Like [`Transcript::export`], from segment `start` on. Empty when
+    /// there's nothing from there on.
+    pub fn export_from(&self, start: usize, markdown: bool, timestamps: bool) -> String {
+        if self.segments.is_empty() {
+            return String::new();
+        }
+        if start == 0 {
+            return self.export(markdown, timestamps);
+        }
+        let mut stream = ExportStream::new(markdown, timestamps);
+        let mut out = String::new();
+        for u in self.segments.iter().skip(start) {
+            let name = u.speaker.as_deref().map(|k| self.speaker_name(k));
+            out.push_str(&stream.push(u.speaker.as_deref(), name.as_deref(), &u.text, u.start, u.end));
+        }
+        out + stream.finish()
+    }
 }
 
 /// Whether a final segment by `speaker` starting at `start` opens a new

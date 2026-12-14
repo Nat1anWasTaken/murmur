@@ -164,6 +164,12 @@ pub async fn connect() -> Result<Connection, ConnectError> {
     Ok(Connection { reader: BufReader::new(r), writer: w })
 }
 
+impl crate::control::Caller for Connection {
+    async fn call(&mut self, command: Command) -> Reply {
+        Connection::call(self, &command).await.map_err(|e| format!("lost the connection to murmur: {e}"))?
+    }
+}
+
 impl Connection {
     /// Sends one command and waits for its reply. An `Err` means the
     /// connection failed, for instance because the window was closed.
@@ -379,7 +385,7 @@ mod tests {
         let mut conn = Connection { reader: BufReader::new(r), writer: w };
         assert_eq!(conn.call(&Command::Status).await.unwrap(), Ok("{}".into()));
         assert_eq!(conn.call(&Command::Clear { force: false }).await.unwrap(), Err("unsaved".into()));
-        let t = Command::Transcript { format: Format::Json, timestamps: None, from_segment: 2 };
+        let t = Command::Transcript { format: Format::Json, timestamps: None, from_segment: 2, last_secs: None };
         assert!(conn.call(&t).await.unwrap().unwrap().contains("from_segment: 2"), "several requests on one connection");
 
         assert!(matches!(unix::bind(&path), Err(StartError::Taken)), "a second window doesn't take over");

@@ -910,15 +910,23 @@ impl App {
         };
         match c {
             Command::Status => Ok(to_json(&self.status())),
-            Command::Transcript { format, timestamps, from_segment } => {
+            Command::Transcript { format, timestamps, from_segment, last_secs } => {
                 let ts = timestamps.unwrap_or_else(|| self.cfg.show_timestamps());
-                Ok(match format {
-                    Format::Json => to_json(&self.segments(from_segment)),
+                let start = match last_secs {
+                    Some(secs) => from_segment.max(self.first_segment_within(secs)),
+                    None => from_segment,
+                };
+                if format == Format::Json {
+                    return Ok(to_json(&self.segments(start)));
+                }
+                let text = self.transcript.export_from(start, format == Format::Markdown, ts);
+                Ok(match text {
                     // `mur transcript` prints nothing, so its output stays the transcript.
-                    _ if self.transcript.is_empty() && from == Client::Cli => String::new(),
+                    _ if from == Client::Cli => text,
                     _ if self.transcript.is_empty() => "The transcript is empty.".into(),
-                    Format::Text => self.transcript.export(false, ts),
-                    Format::Markdown => self.transcript.export(true, ts),
+                    t if t.is_empty() && last_secs.is_some() => "Nothing was transcribed in that time.".into(),
+                    t if t.is_empty() => "No segments from there on.".into(),
+                    t => t,
                 })
             }
             Command::Start => {
@@ -1004,6 +1012,15 @@ impl App {
             saved_path: self.saved_path.as_deref().map(config::tilde),
             timestamps: self.cfg.show_timestamps(),
         }
+    }
+
+    /// The first segment that ends within the last `secs` of recording time.
+    /// Counted back from now while recording, so silence counts too.
+    fn first_segment_within(&self, secs: f64) -> usize {
+        let segments = &self.transcript.segments;
+        let latest = segments.last().map(|u| u.end).unwrap_or(0.0).max(self.elapsed().as_secs_f64());
+        let cutoff = latest - secs.max(0.0);
+        segments.iter().position(|u| u.end >= cutoff).unwrap_or(segments.len())
     }
 
     fn segments(&self, from: usize) -> control::Segments {
@@ -1983,16 +2000,34 @@ mod tests {
 
         a.transcript.push(vec![providers::Utt::new(Some("0".into()), "hello there", 0.0, 1.0)]);
         a.transcript.push(vec![providers::Utt::new(Some("1".into()), "hi", 1.0, 2.0)]);
-        let j: serde_json::Value =
-            serde_json::from_str(&cmd(&mut a, Command::Transcript { format: Format::Json, timestamps: None, from_segment: 1 }).unwrap()).unwrap();
+        let j: serde_json::Value = serde_json::from_str(
+            &cmd(&mut a, Command::Transcript { format: Format::Json, timestamps: None, from_segment: 1, last_secs: None }).unwrap(),
+        )
+        .unwrap();
         assert_eq!(j["segments"].as_array().unwrap().len(), 1);
         assert_eq!(j["segments"][0]["speaker_id"], "1");
         assert_eq!(j["next_segment"], 2);
 
         assert!(cmd(&mut a, Command::RenameSpeaker { speaker: "9".into(), name: "X".into() }).is_err());
         cmd(&mut a, Command::RenameSpeaker { speaker: "0".into(), name: "Alice".into() }).unwrap();
-        let text = cmd(&mut a, Command::Transcript { format: Format::Text, timestamps: Some(false), from_segment: 0 }).unwrap();
+        let text = cmd(&mut a, Command::Transcript { format: Format::Text, timestamps: Some(false), from_segment: 0, last_secs: None }).unwrap();
         assert!(text.starts_with("Alice: hello there"), "{text}");
+
+        a.transcript.push(vec![providers::Utt::new(Some("0".into()), "much later", 100.0, 102.0)]);
+        let recent = |a: &mut App, format, last| {
+            cmd(a, Command::Transcript { format, timestamps: Some(true), from_segment: 0, last_secs: Some(last) }).unwrap()
+        };
+        assert_eq!(recent(&mut a, Format::Text, 30.0), "[01:40] Alice: much later\n");
+        let j: serde_json::Value = serde_json::from_str(&recent(&mut a, Format::Json, 100.5)).unwrap();
+        assert_eq!(j["segments"].as_array().unwrap().len(), 2, "from \"hi\", which ends at 2s, on");
+        assert_eq!(j["segments"][0]["index"], 1);
+        assert_eq!(recent(&mut a, Format::Markdown, 1000.0).matches("**Alice**").count(), 2, "everything");
+        a.rec_total = Duration::from_secs(500);
+        assert_eq!(recent(&mut a, Format::Text, 60.0), "Nothing was transcribed in that time.", "counts back from now");
+        assert_eq!(
+            a.run_command(Client::Cli, Command::Transcript { format: Format::Text, timestamps: None, from_segment: 9, last_secs: None }),
+            Ok(String::new())
+        );
 
         let err = cmd(&mut a, Command::Clear { force: false }).unwrap_err();
         assert!(err.contains("force: true"), "unsaved text needs force: {err}");

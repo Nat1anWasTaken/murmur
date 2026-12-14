@@ -11,9 +11,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::audio::{self, Capture, Level};
-use crate::config::{self, Config, general_schema};
+use crate::config::{self, Config, Registry, general_schema};
+use crate::control::{self, Command, Format, Request};
+use crate::features::{self, Button, Feature, Outcome};
 use crate::input::TextInput;
-use crate::providers::schema::{self, Choice, Field, Kind, get_bool, get_float, get_int, get_str};
+use crate::providers::schema::{self, Choice, Effect, Field, Kind, get_bool, get_float, get_int, get_str};
 use crate::providers::{self, Diarization, EventSink, Provider, ProviderEvent, Settings};
 use crate::transcript::Transcript;
 
@@ -26,8 +28,19 @@ pub enum Rec {
 }
 
 pub enum AppEvent {
-    KeyTest { provider: String, result: Result<String, String> },
-    Options { source: String, result: Result<Vec<Choice>, String> },
+    KeyTest {
+        provider: String,
+        result: Result<String, String>,
+    },
+    Options {
+        source: String,
+        result: Result<Vec<Choice>, String>,
+    },
+    /// A toast from a background task, e.g. a feature that failed to start.
+    Notice {
+        text: String,
+        error: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,11 +74,24 @@ pub struct Toast {
     pub at: Instant,
 }
 
+/// A page of settings and the config table it edits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scope {
     General,
     Provider(String),
+    Feature(String),
 }
+
+/// A row in the settings sidebar.
+pub enum Nav {
+    /// A group label; it can't be selected.
+    Group(&'static str),
+    /// A selectable page. `index` is its position in `App::sections`.
+    Page { scope: Scope, index: usize, nested: bool },
+}
+
+const TEST_KEY: Button = Button::new("test_key", "t", "Test key", "Checks the API key with a small request to the provider.");
+const USE_PROVIDER: Button = Button::new("use_provider", "", "Use this provider", "Make this the provider used when you start recording.");
 
 pub enum ConfirmKind {
     Quit,
@@ -143,8 +169,7 @@ pub enum Modal {
 #[derive(Debug, Clone)]
 pub enum Item {
     Field(Field),
-    TestKey,
-    UseProvider,
+    Button(Button),
 }
 
 #[derive(Default)]
@@ -156,6 +181,11 @@ pub struct SettingsState {
     pub offset: usize,
     pub testing: bool,
     pub reveal: bool,
+}
+
+enum StartError {
+    NoKey(Arc<dyn Provider>),
+    Other(String),
 }
 
 struct Session {
@@ -196,6 +226,9 @@ pub struct RenderCache {
 pub struct App {
     pub cfg: Config,
     pub providers: Vec<Arc<dyn Provider>>,
+    pub features: Vec<Arc<dyn Feature>>,
+    /// Set once features run; headless mode and tests leave it empty.
+    feature_ctx: Option<features::Context>,
     pub demo: bool,
     pub transcript: Transcript,
     pub rec: Rec,
@@ -233,16 +266,12 @@ pub fn ctrl_c(k: &KeyEvent) -> bool {
 }
 
 impl App {
-    pub fn new(
-        cfg: Config,
-        providers: Vec<Arc<dyn Provider>>,
-        demo: bool,
-        events: mpsc::UnboundedSender<AppEvent>,
-        provider_tx: providers::EventTx,
-    ) -> Self {
+    pub fn new(cfg: Config, reg: Registry, demo: bool, events: mpsc::UnboundedSender<AppEvent>, provider_tx: providers::EventTx) -> Self {
         Self {
             cfg,
-            providers,
+            providers: reg.providers,
+            features: reg.features,
+            feature_ctx: None,
             demo,
             transcript: Transcript::default(),
             rec: Rec::Idle,
@@ -276,6 +305,20 @@ impl App {
         }
     }
 
+    /// Start the features and re-apply them whenever their settings change.
+    pub fn start_features(&mut self, ctx: features::Context) {
+        for f in &self.features {
+            f.apply(&self.cfg.feature(f.id()), &ctx);
+        }
+        self.feature_ctx = Some(ctx);
+    }
+
+    pub fn stop_features(&mut self) {
+        for f in &self.features {
+            f.shutdown();
+        }
+    }
+
     // ---------- small helpers ----------
 
     pub fn provider(&self) -> Arc<dyn Provider> {
@@ -285,6 +328,10 @@ impl App {
 
     pub fn provider_by_id(&self, id: &str) -> Option<Arc<dyn Provider>> {
         self.providers.iter().find(|p| p.id() == id).cloned()
+    }
+
+    pub fn feature_by_id(&self, id: &str) -> Option<Arc<dyn Feature>> {
+        self.features.iter().find(|f| f.id() == id).cloned()
     }
 
     pub fn provider_settings(&self, id: &str) -> Settings {
@@ -326,43 +373,70 @@ impl App {
         }
     }
 
-    /// Settings tabs: None is General, then providers that have settings.
-    pub fn tabs(&self) -> Vec<Option<Arc<dyn Provider>>> {
-        let mut v = vec![None];
-        v.extend(self.providers.iter().filter(|p| p.env_var().is_some()).cloned().map(Some));
+    /// Selectable settings pages in sidebar order: General, then each
+    /// provider that has settings, then each feature.
+    pub fn sections(&self) -> Vec<Scope> {
+        let mut v = vec![Scope::General];
+        v.extend(self.providers.iter().filter(|p| p.env_var().is_some()).map(|p| Scope::Provider(p.id().into())));
+        v.extend(self.features.iter().map(|f| Scope::Feature(f.id().into())));
+        v
+    }
+
+    /// The sidebar: pages grouped under Providers and Features.
+    pub fn nav(&self) -> Vec<Nav> {
+        let mut v = vec![];
+        let mut group = None;
+        for (index, scope) in self.sections().into_iter().enumerate() {
+            let g = match scope {
+                Scope::General => None,
+                Scope::Provider(_) => Some("Providers"),
+                Scope::Feature(_) => Some("Features"),
+            };
+            if let Some(name) = g
+                && g != group
+            {
+                v.push(Nav::Group(name));
+            }
+            group = g;
+            v.push(Nav::Page { scope, index, nested: g.is_some() });
+        }
         v
     }
 
     pub fn tab_scope(&self, tab: usize) -> Scope {
-        match self.tabs().get(tab).cloned().flatten() {
-            Some(p) => Scope::Provider(p.id().to_string()),
-            None => Scope::General,
-        }
+        self.sections().get(tab).cloned().unwrap_or(Scope::General)
     }
 
     pub fn scope_table(&self, scope: &Scope) -> Settings {
         match scope {
             Scope::General => self.cfg.general.clone(),
             Scope::Provider(id) => self.cfg.settings(id),
+            Scope::Feature(id) => self.cfg.feature(id),
         }
     }
 
     pub fn scope_fields(&self, scope: &Scope) -> Vec<Field> {
+        let t = self.scope_table(scope);
         match scope {
             Scope::General => general_schema(&self.providers),
-            Scope::Provider(id) => self.provider_by_id(id).map(|p| p.schema(&self.cfg.settings(id))).unwrap_or_default(),
+            Scope::Provider(id) => self.provider_by_id(id).map(|p| p.schema(&t)).unwrap_or_default(),
+            Scope::Feature(id) => self.feature_by_id(id).map(|f| f.schema(&t)).unwrap_or_default(),
+        }
+    }
+
+    pub fn scope_buttons(&self, scope: &Scope) -> Vec<Button> {
+        match scope {
+            Scope::General => vec![],
+            Scope::Provider(id) if *id == self.cfg.provider_id() => vec![TEST_KEY],
+            Scope::Provider(_) => vec![TEST_KEY, USE_PROVIDER],
+            Scope::Feature(id) => self.feature_by_id(id).map(|f| f.buttons(&self.cfg.feature(id))).unwrap_or_default(),
         }
     }
 
     pub fn items(&self, tab: usize) -> Vec<Item> {
         let scope = self.tab_scope(tab);
         let mut v: Vec<Item> = self.scope_fields(&scope).into_iter().map(Item::Field).collect();
-        if let Scope::Provider(id) = &scope {
-            v.push(Item::TestKey);
-            if *id != self.cfg.provider_id() {
-                v.push(Item::UseProvider);
-            }
-        }
+        v.extend(self.scope_buttons(&scope).into_iter().map(Item::Button));
         v
     }
 
@@ -442,6 +516,7 @@ impl App {
                     });
                 }
             }
+            AppEvent::Notice { text, error } => self.push_toast(text, error),
             AppEvent::Options { source, result } => match result {
                 Ok(list) => {
                     self.option_cache.insert(leak(source.clone()), list);
@@ -487,24 +562,30 @@ impl App {
     }
 
     pub fn start(&mut self) {
+        match self.try_start() {
+            Ok(()) => {}
+            Err(StartError::NoKey(p)) => {
+                self.toast_err(format!("Add your {} API key to start", p.name()));
+                self.open_settings_at(Scope::Provider(p.id().to_string()));
+            }
+            Err(StartError::Other(e)) => self.toast_err(e),
+        }
+    }
+
+    fn try_start(&mut self) -> Result<(), StartError> {
         if self.session.is_some() {
-            return;
+            return Ok(());
         }
         let p = self.provider();
         if !self.has_key(p.as_ref()) {
-            self.toast_err(format!("Add your {} API key to start", p.name()));
-            self.open_settings_at(Scope::Provider(p.id().to_string()));
-            return;
+            return Err(StartError::NoKey(p));
         }
         let settings = self.cfg.settings(p.id());
         let (tx, rx) = mpsc::channel::<Vec<i16>>(400);
         let (capture, dummy) = if p.needs_audio() {
             match Capture::start(&self.cfg.device(), p.sample_rate(), tx, self.level.clone()) {
                 Ok(c) => (Some(c), None),
-                Err(e) => {
-                    self.toast_err(format!("Microphone: {e:#}"));
-                    return;
-                }
+                Err(e) => return Err(StartError::Other(format!("Microphone: {e:#}"))),
             }
         } else {
             (None, Some(tx))
@@ -518,6 +599,7 @@ impl App {
         self.session = Some(Session { id, capture, dummy, task, stop_at: None });
         self.rec = Rec::Connecting;
         self.follow = true;
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -574,6 +656,11 @@ impl App {
         }
         let text = self.transcript.export(false, self.cfg.show_timestamps());
         let words = self.transcript.word_count();
+        self.copy_text(text);
+        self.toast(format!("Copied {} word{}", fmt_num(words), if words == 1 { "" } else { "s" }));
+    }
+
+    fn copy_text(&mut self, text: String) {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
         }
@@ -587,7 +674,6 @@ impl App {
             let _ = write!(out, "\x1b]52;c;{b64}\x07");
             let _ = out.flush();
         }
-        self.toast(format!("Copied {} word{}", fmt_num(words), if words == 1 { "" } else { "s" }));
     }
 
     pub fn open_save(&mut self, then_quit: bool) {
@@ -740,6 +826,122 @@ impl App {
         self.toast(format!("Speaker labels {}{note}", if on { "on" } else { "off" }));
     }
 
+    // ---------- commands from MCP clients ----------
+
+    pub fn on_command(&mut self, req: Request) {
+        let reply = self.run_command(req.command);
+        let _ = req.reply.send(reply);
+    }
+
+    fn run_command(&mut self, c: Command) -> control::Reply {
+        match c {
+            Command::Status => Ok(to_json(&self.status())),
+            Command::Transcript { format, timestamps, from_segment } => {
+                let ts = timestamps.unwrap_or_else(|| self.cfg.show_timestamps());
+                Ok(match format {
+                    Format::Json => to_json(&self.segments(from_segment)),
+                    _ if self.transcript.is_empty() => "The transcript is empty.".into(),
+                    Format::Text => self.transcript.export(false, ts),
+                    Format::Markdown => self.transcript.export(true, ts),
+                })
+            }
+            Command::Start => {
+                match self.rec {
+                    Rec::Idle => {}
+                    Rec::Stopping => return Err("murmur is still finishing the previous recording. Try again in a moment.".into()),
+                    Rec::Connecting | Rec::Recording => return Ok("Already recording.".into()),
+                }
+                match self.try_start() {
+                    Ok(()) => {
+                        let p = self.provider();
+                        self.toast("Recording started by an MCP client");
+                        Ok(format!("Recording with {} ({}) from {}.", p.name(), p.summary(&self.cfg.settings(p.id())), self.device_label()))
+                    }
+                    Err(StartError::NoKey(p)) => Err(format!(
+                        "There's no {} API key. The user has to add one in murmur's settings{}.",
+                        p.name(),
+                        p.env_var().map(|e| format!(" or set ${e}")).unwrap_or_default()
+                    )),
+                    Err(StartError::Other(e)) => Err(e),
+                }
+            }
+            Command::Stop => {
+                if self.session.is_none() || self.rec == Rec::Stopping {
+                    return Ok("Not recording.".into());
+                }
+                self.stop();
+                self.toast("Recording stopped by an MCP client");
+                Ok("Stopping. The provider finalizes the last words before the session ends.".into())
+            }
+            Command::Clear { force } => {
+                if self.transcript.dirty && !self.transcript.is_empty() && !force {
+                    let words = self.transcript.word_count();
+                    return Err(format!("The transcript has {} unsaved words. Pass force: true to delete it anyway.", fmt_num(words)));
+                }
+                self.clear();
+                Ok("Cleared the transcript.".into())
+            }
+            Command::RenameSpeaker { speaker, name } => {
+                if !self.transcript.speakers().contains(&speaker) {
+                    let known = self.transcript.speakers().join(", ");
+                    let known = if known.is_empty() { "none yet".into() } else { known };
+                    return Err(format!("No speaker with id \"{speaker}\". Known ids: {known}."));
+                }
+                self.transcript.rename(&speaker, &name);
+                Ok(format!("{speaker} is now shown as {}.", self.transcript.speaker_name(&speaker)))
+            }
+        }
+    }
+
+    fn status(&self) -> control::Status {
+        let p = self.provider();
+        let s = self.cfg.settings(p.id());
+        let t = &self.transcript;
+        control::Status {
+            state: match self.rec {
+                Rec::Idle => "idle",
+                Rec::Connecting => "connecting",
+                Rec::Recording => "recording",
+                Rec::Stopping => "stopping",
+            },
+            provider: p.id().into(),
+            provider_name: p.name().into(),
+            provider_summary: p.summary(&s),
+            device: self.device_label(),
+            elapsed_secs: (self.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            segments: t.segments.len(),
+            words: t.word_count(),
+            speakers: t.speakers().iter().map(|k| control::Speaker { id: k.clone(), name: t.speaker_name(k) }).collect(),
+            speaker_labels: match self.diarization() {
+                Diarization::On => "on",
+                Diarization::Off => "off",
+                Diarization::Unsupported => "unsupported",
+            },
+            unsaved: t.dirty && !t.is_empty(),
+            saved_path: self.saved_path.as_deref().map(config::tilde),
+        }
+    }
+
+    fn segments(&self, from: usize) -> control::Segments {
+        let t = &self.transcript;
+        let segments = t
+            .segments
+            .iter()
+            .enumerate()
+            .skip(from)
+            .map(|(index, u)| control::Segment {
+                index,
+                speaker_id: u.speaker.clone(),
+                speaker: u.speaker.as_deref().map(|k| t.speaker_name(k)),
+                start: (u.start * 100.0).round() / 100.0,
+                end: (u.end * 100.0).round() / 100.0,
+                text: u.text.trim().to_string(),
+            })
+            .collect();
+        let interim = t.interim.iter().map(|u| u.text.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+        control::Segments { segments, next_segment: t.segments.len(), interim }
+    }
+
     // ---------- pickers ----------
 
     fn open_picker(&mut self, title: &str, items: Vec<Choice>, kind: PickerKind, current: String, custom: bool, refreshable: bool) {
@@ -845,16 +1047,13 @@ impl App {
 
     pub fn open_settings(&mut self) {
         self.refresh_devices();
-        let tab = self.tabs().iter().position(|t| t.as_ref().is_some_and(|p| p.id() == self.cfg.provider_id())).unwrap_or(0);
+        let active = Scope::Provider(self.cfg.provider_id());
+        let tab = self.sections().iter().position(|s| *s == active).unwrap_or(0);
         self.settings = Some(SettingsState { tab, ..Default::default() });
     }
 
     fn open_settings_at(&mut self, scope: Scope) {
-        let tab = self.tabs().iter().position(|t| match (&scope, t) {
-            (Scope::Provider(id), Some(p)) => p.id() == id,
-            (Scope::General, None) => true,
-            _ => false,
-        });
+        let tab = self.sections().iter().position(|s| *s == scope);
         self.settings = Some(SettingsState { tab: tab.unwrap_or(0), ..Default::default() });
         // Start typing the key right away.
         if let Some(Item::Field(f)) = self.items(tab.unwrap_or(0)).first()
@@ -865,16 +1064,12 @@ impl App {
     }
 
     pub fn set_value(&mut self, scope: &Scope, key: &str, v: toml::Value) {
-        let mut restart = false;
+        let changed = self.scope_table(scope).get(key) != Some(&v);
+        let effect =
+            if changed { self.scope_fields(scope).iter().find(|f| f.key == key).map(|f| f.effect).unwrap_or_default() } else { Effect::None };
         match scope {
             Scope::General => {
-                if self.cfg.general.get(key) != Some(&v) {
-                    restart = matches!(key, "provider" | "device");
-                }
                 self.cfg.general.insert(key.into(), v);
-                if key == "show_timestamps" {
-                    self.cache = None;
-                }
             }
             Scope::Provider(id) => {
                 let p = self.provider_by_id(id);
@@ -884,10 +1079,26 @@ impl App {
                     providers::fill(p.as_ref(), t);
                 }
             }
+            Scope::Feature(id) => {
+                let f = self.feature_by_id(id);
+                let t = self.cfg.features.entry(id.clone()).or_default();
+                t.insert(key.into(), v);
+                if let Some(f) = f {
+                    features::fill(f.as_ref(), t);
+                    if let Some(ctx) = &self.feature_ctx {
+                        f.apply(t, ctx);
+                    }
+                }
+            }
+        }
+        let restart = effect == Effect::RestartRecording;
+        if effect == Effect::Rerender {
+            self.cache = None;
         }
         self.save_config();
         if let Some(st) = &mut self.settings {
-            let note = if matches!(self.rec, Rec::Recording | Rec::Connecting) && !restart { " · applies from the next start" } else { "" };
+            let pending = matches!(self.rec, Rec::Recording | Rec::Connecting) && matches!(scope, Scope::Provider(_)) && !restart;
+            let note = if pending { " · applies from the next start" } else { "" };
             st.status = Some((format!("Saved{note}"), false));
         }
         if restart {
@@ -958,16 +1169,36 @@ impl App {
                 Kind::Select { .. } => self.open_field_picker(scope, &f),
                 _ => self.begin_edit(idx),
             },
-            Item::TestKey => self.test_key(),
-            Item::UseProvider => {
-                if let Scope::Provider(id) = scope {
-                    let name = self.provider_by_id(&id).map(|p| p.name()).unwrap_or_default();
-                    self.set_value(&Scope::General, "provider", id.into());
-                    if let Some(st) = &mut self.settings {
-                        st.status = Some((format!("{name} is now the active provider"), false));
+            Item::Button(b) => self.press(&scope, b.id),
+        }
+    }
+
+    fn press(&mut self, scope: &Scope, id: &str) {
+        match (scope, id) {
+            (Scope::Provider(_), "test_key") => self.test_key(),
+            (Scope::Provider(pid), "use_provider") => {
+                let name = self.provider_by_id(pid).map(|p| p.name()).unwrap_or_default();
+                self.set_value(&Scope::General, "provider", pid.clone().into());
+                self.set_status(format!("{name} is now the active provider"), false);
+            }
+            (Scope::Feature(fid), _) => {
+                let Some(f) = self.feature_by_id(fid) else { return };
+                match f.press(id, &self.cfg.feature(fid)) {
+                    Ok(Outcome::Message(m)) => self.set_status(m, false),
+                    Ok(Outcome::Copy { text, message }) => {
+                        self.copy_text(text);
+                        self.set_status(message, false);
                     }
+                    Err(e) => self.set_status(e, true),
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn set_status(&mut self, text: String, error: bool) {
+        if let Some(st) = &mut self.settings {
+            st.status = Some((text, error));
         }
     }
 
@@ -1027,7 +1258,7 @@ impl App {
 
     fn settings_tab(&mut self, tab: usize) {
         self.commit_edit();
-        let n = self.tabs().len();
+        let n = self.sections().len();
         if let Some(st) = &mut self.settings {
             st.tab = tab % n;
             st.focus = 0;
@@ -1158,7 +1389,7 @@ impl App {
             return;
         }
         let tab = self.settings.as_ref().map(|s| s.tab).unwrap_or(0);
-        let n = self.tabs().len();
+        let n = self.sections().len();
         match k.code {
             KeyCode::Esc | KeyCode::Char(',') | KeyCode::Char('q') => self.close_settings(),
             KeyCode::Up | KeyCode::Char('k') => self.settings_move(-1),
@@ -1179,13 +1410,20 @@ impl App {
                 let f = self.settings.as_ref().map(|s| s.focus).unwrap_or(0);
                 self.activate(f);
             }
-            KeyCode::Char('t') => self.test_key(),
             KeyCode::Char('v') => {
                 if let Some(st) = &mut self.settings {
                     st.reveal = !st.reveal;
                 }
             }
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char(c) => {
+                // Button shortcuts on the current page, e.g. t for Test key.
+                let items = self.items(tab);
+                let hit = items.iter().position(|i| matches!(i, Item::Button(b) if !b.key.is_empty() && b.key.starts_with(c)));
+                if let Some(i) = hit {
+                    self.activate(i);
+                }
+            }
             _ => {}
         }
     }
@@ -1396,6 +1634,10 @@ impl App {
     }
 }
 
+fn to_json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
 fn leak(s: String) -> &'static str {
     // Option sources are a handful of fixed names; this runs once per name.
     Box::leak(s.into_boxed_str())
@@ -1418,12 +1660,12 @@ mod tests {
     use super::*;
 
     fn app() -> App {
-        let providers = providers::registry(true);
+        let reg = crate::registry(true);
         let mut cfg = Config::default();
-        cfg.fill(&providers);
+        cfg.fill(&reg);
         let (tx, _rx) = mpsc::unbounded_channel();
         let (ptx, _prx) = mpsc::unbounded_channel();
-        let mut a = App::new(cfg, providers, true, tx, ptx);
+        let mut a = App::new(cfg, reg, true, tx, ptx);
         a.cfg.general.insert("provider".into(), "demo".into());
         a
     }
@@ -1484,5 +1726,86 @@ mod tests {
         assert_eq!(v.last().unwrap().value, "xx-YY");
         a.picker_choose(v.len() - 1);
         assert_eq!(get_str(&a.cfg.settings("deepgram"), "language"), "xx-YY");
+    }
+
+    #[test]
+    fn providers_and_features_are_grouped_in_the_sidebar() {
+        let a = app();
+        let nav = a.nav();
+        let labels: Vec<String> = nav
+            .iter()
+            .map(|n| match n {
+                Nav::Group(g) => format!("[{g}]"),
+                Nav::Page { scope, nested, .. } => format!("{}{scope:?}", if *nested { "  " } else { "" }),
+            })
+            .collect();
+        assert_eq!(labels[0], "General");
+        assert_eq!(labels[1], "[Providers]");
+        assert!(labels[2..7].iter().all(|l| l.starts_with("  Provider(")), "{labels:?}");
+        assert_eq!(labels[7], "[Features]");
+        assert_eq!(labels[8], "  Feature(\"mcp\")");
+        // Page indexes line up with sections(), which Tab and the number keys use.
+        for n in &nav {
+            if let Nav::Page { scope, index, .. } = n {
+                assert_eq!(a.tab_scope(*index), *scope);
+            }
+        }
+    }
+
+    #[test]
+    fn feature_page_has_fields_and_buttons() {
+        let mut a = app();
+        let tab = a.sections().iter().position(|s| *s == Scope::Feature("mcp".into())).unwrap();
+        let items = a.items(tab);
+        assert!(items.iter().any(|i| matches!(i, Item::Field(f) if f.key == "http_port")));
+        assert!(items.iter().any(|i| matches!(i, Item::Button(b) if b.id == "copy_stdio")));
+        // Without a feature context (tests, headless), changing a value only saves it.
+        a.set_value(&Scope::Feature("mcp".into()), "http_port", 8000.into());
+        assert_eq!(get_int(&a.cfg.feature("mcp"), "http_port"), 8000);
+        assert_eq!(a.features[0].status(), features::Status::Off);
+    }
+
+    #[test]
+    fn field_effects_replace_key_checks() {
+        let mut a = app();
+        a.cache = Some(RenderCache { key: (0, 0, false), lines: vec![] });
+        a.set_value(&Scope::General, "save_dir", "~/x".into());
+        assert!(a.cache.is_some(), "no effect declared");
+        a.set_value(&Scope::General, "show_timestamps", false.into());
+        assert!(a.cache.is_none(), "Rerender clears the cache");
+    }
+
+    fn cmd(a: &mut App, c: Command) -> control::Reply {
+        a.run_command(c)
+    }
+
+    #[tokio::test]
+    async fn commands_drive_the_app() {
+        let mut a = app();
+        let st: serde_json::Value = serde_json::from_str(&cmd(&mut a, Command::Status).unwrap()).unwrap();
+        assert_eq!(st["state"], "idle");
+        assert_eq!(cmd(&mut a, Command::Stop).unwrap(), "Not recording.");
+
+        cmd(&mut a, Command::Start).unwrap();
+        assert_eq!(a.rec, Rec::Connecting);
+        assert_eq!(cmd(&mut a, Command::Start).unwrap(), "Already recording.");
+        a.abort();
+
+        a.transcript.push(vec![providers::Utt::new(Some("0".into()), "hello there", 0.0, 1.0)]);
+        a.transcript.push(vec![providers::Utt::new(Some("1".into()), "hi", 1.0, 2.0)]);
+        let j: serde_json::Value =
+            serde_json::from_str(&cmd(&mut a, Command::Transcript { format: Format::Json, timestamps: None, from_segment: 1 }).unwrap()).unwrap();
+        assert_eq!(j["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(j["segments"][0]["speaker_id"], "1");
+        assert_eq!(j["next_segment"], 2);
+
+        assert!(cmd(&mut a, Command::RenameSpeaker { speaker: "9".into(), name: "X".into() }).is_err());
+        cmd(&mut a, Command::RenameSpeaker { speaker: "0".into(), name: "Alice".into() }).unwrap();
+        let text = cmd(&mut a, Command::Transcript { format: Format::Text, timestamps: Some(false), from_segment: 0 }).unwrap();
+        assert!(text.starts_with("Alice: hello there"), "{text}");
+
+        assert!(cmd(&mut a, Command::Clear { force: false }).is_err(), "unsaved text needs force");
+        cmd(&mut a, Command::Clear { force: true }).unwrap();
+        assert!(a.transcript.is_empty());
     }
 }

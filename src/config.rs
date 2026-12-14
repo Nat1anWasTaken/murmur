@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::providers::schema::{Choice, Field, Kind, fill_defaults, get_bool, get_str};
+use crate::features::Feature;
+use crate::providers::schema::{Choice, Effect, Field, Kind, fill_defaults, get_bool, get_str};
 use crate::providers::{Provider, Settings, fill};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -15,6 +17,15 @@ use crate::providers::{Provider, Settings, fill};
 pub struct Config {
     pub general: Settings,
     pub providers: BTreeMap<String, Settings>,
+    /// One table per optional feature, e.g. `[features.mcp]`.
+    pub features: BTreeMap<String, Settings>,
+}
+
+/// Everything that contributes settings: providers and features.
+#[derive(Clone)]
+pub struct Registry {
+    pub providers: Vec<Arc<dyn Provider>>,
+    pub features: Vec<Arc<dyn Feature>>,
 }
 
 pub fn dir() -> PathBuf {
@@ -28,25 +39,27 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 
-pub fn general_schema(providers: &[std::sync::Arc<dyn Provider>]) -> Vec<Field> {
+pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
     vec![
         Field::new(
             "provider",
             "Provider",
-            "The service that transcribes your audio. Each has its own tab with settings and API key.",
+            "The service that transcribes your audio. Each has its own page under Providers, with its settings and API key.",
             Kind::Select {
                 default: "deepgram",
                 options: providers.iter().map(|p| Choice::new(p.id(), p.name())).collect(),
                 custom: false,
                 dynamic: None,
             },
-        ),
+        )
+        .with_effect(Effect::RestartRecording),
         Field::new(
             "device",
             "Input device",
             "Microphone to record from. To capture system audio, use a loopback device such as BlackHole.",
             Kind::Select { default: "", options: vec![Choice::new("", "System default")], custom: false, dynamic: Some("devices") },
-        ),
+        )
+        .with_effect(Effect::RestartRecording),
         Field::new(
             "save_dir",
             "Save folder",
@@ -64,12 +77,13 @@ pub fn general_schema(providers: &[std::sync::Arc<dyn Provider>]) -> Vec<Field> 
                 dynamic: None,
             },
         ),
-        Field::new("show_timestamps", "Timestamps", "Show the time each paragraph starts.", Kind::Bool { default: true }),
+        Field::new("show_timestamps", "Timestamps", "Show the time each paragraph starts.", Kind::Bool { default: true })
+            .with_effect(Effect::Rerender),
     ]
 }
 
 impl Config {
-    pub fn load(providers: &[std::sync::Arc<dyn Provider>]) -> (Config, Option<String>) {
+    pub fn load(reg: &Registry) -> (Config, Option<String>) {
         let p = path();
         let (mut cfg, warning) = match std::fs::read_to_string(&p) {
             Ok(text) => match toml::from_str::<Config>(&text) {
@@ -82,17 +96,21 @@ impl Config {
             },
             Err(_) => (Config::default(), None),
         };
-        cfg.fill(providers);
+        cfg.fill(reg);
         (cfg, warning)
     }
 
-    pub fn fill(&mut self, providers: &[std::sync::Arc<dyn Provider>]) {
+    pub fn fill(&mut self, reg: &Registry) {
+        let providers = &reg.providers;
         fill_defaults(&general_schema(providers), &mut self.general);
         if !providers.iter().any(|p| p.id() == get_str(&self.general, "provider")) {
             self.general.insert("provider".into(), providers[0].id().into());
         }
         for p in providers {
             fill(p.as_ref(), self.providers.entry(p.id().to_string()).or_default());
+        }
+        for f in &reg.features {
+            crate::features::fill(f.as_ref(), self.features.entry(f.id().to_string()).or_default());
         }
     }
 
@@ -123,6 +141,10 @@ impl Config {
 
     pub fn settings(&self, id: &str) -> Settings {
         self.providers.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn feature(&self, id: &str) -> Settings {
+        self.features.get(id).cloned().unwrap_or_default()
     }
 }
 
@@ -177,11 +199,14 @@ fn write_private(p: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::registry;
+
+    fn registry() -> Registry {
+        crate::registry(false)
+    }
 
     #[test]
     fn round_trip_with_defaults() {
-        let providers = registry(false);
+        let providers = registry();
         let mut cfg = Config::default();
         cfg.fill(&providers);
         assert_eq!(cfg.provider_id(), "deepgram");
@@ -206,12 +231,13 @@ mod tests {
 
     #[test]
     fn partial_config_keeps_values() {
-        let providers = registry(false);
+        let providers = registry();
         let mut cfg: Config = toml::from_str("[general]\nprovider = \"speechmatics\"\n[providers.deepgram]\nlanguage = \"ja\"\n").unwrap();
         cfg.fill(&providers);
         assert_eq!(cfg.provider_id(), "speechmatics");
         assert_eq!(get_str(&cfg.providers["deepgram"], "language"), "ja");
         assert_eq!(get_str(&cfg.providers["deepgram"], "model"), "nova-3");
+        assert!(!get_bool(&cfg.features["mcp"], "http_enabled"), "features get their defaults too");
     }
 
     #[test]

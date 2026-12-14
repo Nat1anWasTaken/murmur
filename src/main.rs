@@ -1,12 +1,17 @@
 mod app;
 mod audio;
 mod config;
+mod control;
+mod features;
 mod input;
+mod mcp;
 mod providers;
 mod transcript;
 mod ui;
 
 use std::io::stdout;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,8 +26,12 @@ use tokio::sync::mpsc;
 const HELP: &str = "murmur: real-time transcription in your terminal
 
 Usage: mur [--demo]
+       mur mcp [--demo]
 
-  --demo        Try the interface with a scripted conversation (no API key, no mic)
+  mcp           Run as an MCP server on stdin/stdout, without a window, for
+                AI agents that start murmur themselves. To let agents use the
+                open window instead, turn on Settings → Features → MCP server.
+  --demo        Use a scripted conversation (no API key, no mic)
   -h, --help    Show this help
   -V, --version Show the version
 
@@ -34,12 +43,18 @@ fn restore_terminal() {
     let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
+pub fn registry(demo: bool) -> config::Registry {
+    config::Registry { providers: providers::registry(demo), features: features::registry() }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut demo = false;
-    for a in std::env::args().skip(1) {
+    let mut mcp_mode = false;
+    for (i, a) in std::env::args().skip(1).enumerate() {
         match a.as_str() {
             "--demo" => demo = true,
+            "mcp" if i == 0 => mcp_mode = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());
@@ -67,15 +82,28 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let providers = providers::registry(demo);
-    let (mut cfg, warning) = config::Config::load(&providers);
+    let reg = registry(demo);
+    let (mut cfg, warning) = config::Config::load(&reg);
     if demo {
         cfg.general.insert("provider".into(), "demo".into());
     }
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let (prov_tx, mut prov_rx) = mpsc::unbounded_channel();
-    let mut app = app::App::new(cfg, providers, demo, app_tx, prov_tx);
+    let (control, mut cmd_rx) = control::Control::channel();
+    let mut app = app::App::new(cfg, reg, demo, app_tx.clone(), prov_tx);
+
+    if mcp_mode {
+        if let Some(w) = warning {
+            tracing::warn!("{w}");
+        }
+        let allow = providers::schema::get_bool(&app.cfg.feature(features::mcp::ID), "allow_control");
+        let server = mcp::Server::new(control, Arc::new(AtomicBool::new(allow)));
+        let result = run_mcp(&mut app, server, &mut app_rx, &mut prov_rx, &mut cmd_rx).await;
+        app.abort();
+        return result;
+    }
+
     if let Some(w) = warning {
         app.toast_err(w);
     }
@@ -93,10 +121,39 @@ async fn main() -> Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let result = run(&mut terminal, &mut app, &mut app_rx, &mut prov_rx).await;
+    app.start_features(features::Context { control, events: app_tx });
+    let result = run(&mut terminal, &mut app, &mut app_rx, &mut prov_rx, &mut cmd_rx).await;
     app.abort();
+    app.stop_features();
     restore_terminal();
     result
+}
+
+/// `mur mcp`: the same app, driven by MCP commands instead of a terminal.
+/// Nothing may write to stdout here; it carries the protocol.
+async fn run_mcp(
+    app: &mut app::App,
+    server: mcp::Server,
+    app_rx: &mut mpsc::UnboundedReceiver<app::AppEvent>,
+    prov_rx: &mut mpsc::UnboundedReceiver<(u64, providers::ProviderEvent)>,
+    cmd_rx: &mut control::CommandRx,
+) -> Result<()> {
+    tracing::info!("serving MCP on stdio");
+    let mut serve = tokio::spawn(mcp::serve_stdio(server));
+    let mut tick = tokio::time::interval(Duration::from_millis(66));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            r = &mut serve => {
+                tracing::info!("MCP client disconnected");
+                return r?;
+            }
+            Some(req) = cmd_rx.recv() => app.on_command(req),
+            Some(ev) = app_rx.recv() => app.on_app_event(ev),
+            Some((id, ev)) = prov_rx.recv() => app.on_provider_event(id, ev),
+            _ = tick.tick() => app.on_tick(),
+        }
+    }
 }
 
 async fn run(
@@ -104,6 +161,7 @@ async fn run(
     app: &mut app::App,
     app_rx: &mut mpsc::UnboundedReceiver<app::AppEvent>,
     prov_rx: &mut mpsc::UnboundedReceiver<(u64, providers::ProviderEvent)>,
+    cmd_rx: &mut control::CommandRx,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(66));
@@ -117,6 +175,7 @@ async fn run(
                 None => break,
             },
             Some(ev) = app_rx.recv() => app.on_app_event(ev),
+            Some(req) = cmd_rx.recv() => app.on_command(req),
             Some((id, ev)) = prov_rx.recv() => {
                 app.on_provider_event(id, ev);
                 // Drain bursts before redrawing.

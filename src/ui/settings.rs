@@ -209,6 +209,7 @@ fn value_spans(app: &App, f: &Field, scope: &Scope, reveal: bool) -> Vec<Span<'s
             let label = opts.iter().find(|c| c.value == v).map(|c| c.label.clone());
             let mut s = match label {
                 Some(l) => vec![Span::styled(l, Style::new().fg(Color::White))],
+                None if v.is_empty() => vec![Span::styled("Default", Style::new().fg(DIM))],
                 None => vec![Span::styled(v.clone(), Style::new().fg(Color::White)), Span::styled("  (custom)", Style::new().fg(DIM))],
             };
             let show_code = opts.iter().any(|c| c.value == v && !c.label.to_lowercase().contains(&v.to_lowercase()));

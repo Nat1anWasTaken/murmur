@@ -87,14 +87,17 @@ async fn connect(s: &Settings) -> Result<ws::Ws> {
     let mut ws = ws::connect(URL, &[]).await?;
     use futures::SinkExt;
     ws.send(json_msg(handshake(s, &key))).await?;
-    ws::wait_for(&mut ws, |v| {
-        if v.get("sessionId").is_some() {
-            return Ok(true);
-        }
-        bail!("Meta rejected the session: {}", v["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string()))
-    })
-    .await?;
+    ws::wait_for(&mut ws, accepted).await?;
     Ok(ws)
+}
+
+/// The handshake reply. A rejection carries a `sessionId` too, so check
+/// for an error first.
+fn accepted(v: &Value) -> Result<bool> {
+    if v["type"] == "error" || v.get("sessionId").is_none() {
+        bail!("Meta rejected the session: {}", v["message"].as_str().map(String::from).unwrap_or_else(|| v.to_string()));
+    }
+    Ok(true)
 }
 
 fn handshake(s: &Settings, key: &str) -> Value {
@@ -218,6 +221,14 @@ mod tests {
         assert!(finals(&mut rx).is_empty());
         h.on_text(r#"{"type":"speechComplete","turnId":1,"transcript":"Hello there."}"#, &sink).unwrap();
         assert_eq!(finals(&mut rx)[0].text, "Hello there.");
+    }
+
+    #[test]
+    fn rejected_handshake_is_an_error() {
+        // As the server answers a bad key.
+        let v = json!({"type": "error", "message": "Unauthorized: the credential presented in the handshake was not accepted", "sessionId": "voyager/duplex/1"});
+        assert!(accepted(&v).unwrap_err().to_string().contains("Unauthorized"));
+        assert!(accepted(&json!({"sessionId": "voyager/duplex/2"})).unwrap());
     }
 
     #[test]

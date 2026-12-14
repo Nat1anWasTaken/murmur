@@ -433,6 +433,36 @@ mod tests {
         }
     }
 
+    /// Network check: every provider's key test rejects a fake key with an
+    /// auth error, so none of the check URLs is stale. `cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn key_checks_reject_fake_keys() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut bad = vec![];
+        for p in registry(false) {
+            if !p.key_required() {
+                continue;
+            }
+            let mut s = Settings::new();
+            fill(p.as_ref(), &mut s);
+            s.insert("api_key".into(), "invalid-key-for-testing".into());
+            s.insert("region".into(), if p.id() == "azure" { "eastus" } else { "" }.into());
+            let r = p.test_key(&s).await;
+            let msg = match &r {
+                Ok(m) => format!("OK?! {m}"),
+                Err(e) => format!("{e:#}"),
+            };
+            println!("{:<14} {msg:.110}", p.id());
+            // AssemblyAI's token endpoint answers a bad key with 404 "Invalid API key".
+            let stale = msg.contains("HTTP 404") && !msg.to_lowercase().contains("key");
+            if r.is_ok() || stale || msg.contains("error sending request") {
+                bad.push(format!("{}: {msg}", p.id()));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     #[test]
     fn http_error_extracts_message() {
         let m = http_error(401, r#"{"error":{"message":"bad key"}}"#);

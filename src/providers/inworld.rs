@@ -58,11 +58,24 @@ impl Provider for Inworld {
     }
 
     async fn test_key(&self, s: &Settings) -> Result<String> {
-        // There is no read-only endpoint for STT keys; the handshake checks it.
+        // There is no read-only endpoint for STT keys, and the key is only
+        // checked once the config arrives: send it and end the stream at once.
         let key = api_key(s, ENV, "Inworld")?;
         let mut ws = ws::connect(URL, &[("Authorization", format!("Basic {key}"))]).await?;
+        use futures::{SinkExt, StreamExt};
+        ws.send(json_msg(config(s))).await?;
+        ws.send(json_msg(json!({"closeStream": {}}))).await?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), ws.next()).await;
         let _ = ws.close(None).await;
-        Ok("Key accepted".into())
+        match reply {
+            Ok(Some(Ok(Message::Text(t)))) => match error(&serde_json::from_str(t.as_str()).unwrap_or_default()) {
+                Some(e) => bail!("{e}"),
+                None => Ok("Key works".into()),
+            },
+            Ok(Some(Ok(Message::Close(Some(f))))) if u16::from(f.code) != 1000 => bail!("server closed the connection: {}", f.reason),
+            Ok(Some(Err(e))) => Err(e.into()),
+            _ => Ok("Key works".into()),
+        }
     }
 
     async fn run(&self, s: &Settings, audio: &mut AudioRx, sink: &EventSink) -> Result<()> {
@@ -96,6 +109,11 @@ fn config(s: &Settings) -> Value {
         c["prompts"] = json!(prompts);
     }
     json!({"transcribeConfig": c, "audioProtocol": "BINARY"})
+}
+
+fn error(v: &Value) -> Option<String> {
+    let e = v.get("error")?;
+    Some(e["message"].as_str().or(e.as_str()).unwrap_or("error").to_string())
 }
 
 struct Handler {
@@ -143,8 +161,8 @@ impl WsHandler for Handler {
 
     fn on_text(&mut self, text: &str, sink: &EventSink) -> Result<Flow> {
         let v: Value = serde_json::from_str(text)?;
-        if let Some(e) = v.get("error") {
-            bail!("{}", e["message"].as_str().or(e.as_str()).unwrap_or("error"));
+        if let Some(e) = error(&v) {
+            bail!("{e}");
         }
         let r = &v["result"];
         if let Some(t) = r.get("transcription") {
@@ -188,6 +206,15 @@ mod tests {
         }
         assert_eq!(finals[0].text, "Please open the door.");
         assert_eq!((finals[0].start, finals[0].end), (0.1, 1.3));
+    }
+
+    #[test]
+    fn auth_errors() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = EventSink::new(tx, 1, 0.0, 16_000);
+        let mut h = Handler { diarize: false, closing: false, done: false };
+        let e = h.on_text(r#"{"error":{"code":16, "message":"Invalid authorization credentials"}}"#, &sink).unwrap_err();
+        assert!(e.to_string().contains("Invalid authorization"));
     }
 
     #[test]

@@ -1748,6 +1748,41 @@ mod tests {
         }
     }
 
+    fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| crate::ui::draw(f, a)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect()
+    }
+
+    #[test]
+    fn long_provider_list_scrolls_in_the_sidebar() {
+        let mut a = app();
+        a.open_settings();
+        let last = a.sections().iter().rposition(|s| matches!(s, Scope::Provider(_))).unwrap();
+        let name = a
+            .provider_by_id(&match a.tab_scope(last) {
+                Scope::Provider(id) => id,
+                _ => unreachable!(),
+            })
+            .unwrap()
+            .name();
+        a.settings.as_mut().unwrap().tab = last;
+        let lines = screen(&mut a, 120, 30);
+        if std::env::var_os("MURMUR_PRINT_SCREEN").is_some() {
+            println!("{}", lines.join("\n"));
+        }
+        let sidebar: Vec<String> = lines.iter().map(|l| l.chars().take(22).collect()).collect();
+        assert!(sidebar.iter().any(|l| l.contains(name)), "{name} not visible:\n{}", sidebar.join("\n"));
+        assert!(sidebar.iter().any(|l| l.contains("↑ more")), "{}", sidebar.join("\n"));
+        // At the top, General shows and the list continues below.
+        a.settings.as_mut().unwrap().tab = 0;
+        let lines = screen(&mut a, 120, 30);
+        let sidebar: Vec<String> = lines.iter().map(|l| l.chars().take(22).collect()).collect();
+        assert!(sidebar.iter().any(|l| l.contains("General")));
+        assert!(sidebar.iter().any(|l| l.contains("↓ more")), "{}", sidebar.join("\n"));
+    }
+
     #[test]
     fn feature_page_has_fields_and_buttons() {
         let mut a = app();

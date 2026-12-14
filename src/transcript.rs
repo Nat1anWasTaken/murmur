@@ -1,0 +1,260 @@
+//! Transcript model: final segments, in-progress text, speaker names, export.
+
+use std::collections::HashMap;
+
+use crate::providers::Utt;
+
+/// A new paragraph starts after a pause this long, even for the same speaker.
+const PARAGRAPH_GAP: f64 = 2.0;
+const PARAGRAPH_MAX_CHARS: usize = 700;
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub speaker: Option<String>,
+    pub start: f64,
+    pub text: String,
+    pub interim: String,
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    pub segments: Vec<Utt>,
+    pub interim: Vec<Utt>,
+    speakers: Vec<String>,
+    names: HashMap<String, String>,
+    pub dirty: bool,
+    /// Bumped on every change, for render caching.
+    pub version: u64,
+}
+
+impl Transcript {
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub fn push(&mut self, utts: Vec<Utt>) {
+        for u in utts {
+            if u.text.trim().is_empty() {
+                continue;
+            }
+            if let Some(s) = &u.speaker {
+                self.note_speaker(s);
+            }
+            self.segments.push(u);
+            self.dirty = true;
+        }
+        self.interim.clear();
+        self.version += 1;
+    }
+
+    pub fn set_interim(&mut self, utts: Vec<Utt>) {
+        for u in &utts {
+            if let Some(s) = &u.speaker {
+                self.note_speaker(s);
+            }
+        }
+        if utts != self.interim {
+            self.interim = utts;
+            self.version += 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Transcript { version: self.version + 1, ..Default::default() };
+    }
+
+    fn note_speaker(&mut self, s: &str) {
+        if !self.speakers.iter().any(|x| x == s) {
+            self.speakers.push(s.to_string());
+        }
+    }
+
+    /// Speaker keys in order of first appearance.
+    pub fn speakers(&self) -> &[String] {
+        &self.speakers
+    }
+
+    pub fn speaker_index(&self, key: &str) -> usize {
+        self.speakers.iter().position(|s| s == key).unwrap_or(0)
+    }
+
+    pub fn speaker_name(&self, key: &str) -> String {
+        self.names.get(key).cloned().unwrap_or_else(|| format!("Speaker {}", self.speaker_index(key) + 1))
+    }
+
+    pub fn rename(&mut self, key: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            self.names.remove(key);
+        } else {
+            self.names.insert(key.to_string(), name.to_string());
+        }
+        self.dirty = !self.segments.is_empty();
+        self.version += 1;
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.segments.iter().map(|s| count_words(&s.text)).sum()
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.segments.last().map(|s| s.end).unwrap_or(0.0)
+    }
+
+    /// Group segments into paragraphs; in-progress text joins the last one
+    /// when the speaker matches.
+    pub fn blocks(&self) -> Vec<Block> {
+        let mut out: Vec<Block> = vec![];
+        let mut last_end = f64::NEG_INFINITY;
+        for s in &self.segments {
+            let new_para = match out.last() {
+                None => true,
+                Some(b) => b.speaker != s.speaker || s.start - last_end >= PARAGRAPH_GAP || b.text.chars().count() > PARAGRAPH_MAX_CHARS,
+            };
+            if new_para {
+                out.push(Block { speaker: s.speaker.clone(), start: s.start, text: s.text.trim().to_string(), interim: String::new() });
+            } else {
+                let b = out.last_mut().unwrap();
+                join(&mut b.text, s.text.trim());
+            }
+            last_end = s.end;
+        }
+        for u in &self.interim {
+            let text = u.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(b) if b.speaker == u.speaker && u.start - last_end < PARAGRAPH_GAP => join(&mut b.interim, text),
+                _ => {
+                    out.push(Block { speaker: u.speaker.clone(), start: u.start, text: String::new(), interim: text.to_string() });
+                }
+            }
+            last_end = u.end;
+        }
+        out
+    }
+
+    pub fn export(&self, markdown: bool, timestamps: bool) -> String {
+        let mut out = String::new();
+        let any_speaker = self.segments.iter().any(|s| s.speaker.is_some());
+        for b in self.blocks() {
+            if b.text.is_empty() {
+                continue;
+            }
+            let ts = if timestamps { format!("[{}] ", clock(b.start)) } else { String::new() };
+            let who = match (&b.speaker, any_speaker) {
+                (Some(k), _) => Some(self.speaker_name(k)),
+                (None, true) => Some("Unknown".to_string()),
+                (None, false) => None,
+            };
+            match (markdown, who) {
+                (true, Some(w)) => out.push_str(&format!("**{w}** {}\n{}\n\n", ts.trim_end(), b.text).replace(" \n", "\n")),
+                (false, Some(w)) => out.push_str(&format!("{ts}{w}: {}\n\n", b.text)),
+                (_, None) => out.push_str(&format!("{ts}{}\n\n", b.text)),
+            }
+        }
+        out.trim_end().to_string() + "\n"
+    }
+}
+
+/// Join with a space unless either side is CJK text.
+fn join(acc: &mut String, next: &str) {
+    if next.is_empty() {
+        return;
+    }
+    if let (Some(a), Some(b)) = (acc.chars().last(), next.chars().next())
+        && !(is_cjk(a) && is_cjk(b)) && !a.is_whitespace() {
+            acc.push(' ');
+        }
+    acc.push_str(next);
+}
+
+pub fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0xAC00..=0xD7AF)
+}
+
+pub fn count_words(s: &str) -> usize {
+    let mut n = 0;
+    let mut in_word = false;
+    for c in s.chars() {
+        if is_cjk(c) {
+            n += 1;
+            in_word = false;
+        } else if c.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            n += 1;
+            in_word = true;
+        }
+    }
+    n
+}
+
+pub fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(spk: Option<&str>, t: &str, s: f64, e: f64) -> Utt {
+        Utt::new(spk.map(String::from), t, s, e)
+    }
+
+    #[test]
+    fn groups_paragraphs() {
+        let mut t = Transcript::default();
+        t.push(vec![u(Some("A"), "Hello.", 0.0, 1.0), u(Some("A"), "How are you?", 1.2, 2.0)]);
+        t.push(vec![u(Some("B"), "Fine.", 2.5, 3.0)]);
+        t.push(vec![u(Some("B"), "Later.", 9.0, 10.0)]);
+        let b = t.blocks();
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].text, "Hello. How are you?");
+        assert_eq!(b[1].speaker.as_deref(), Some("B"));
+        assert!(t.dirty);
+    }
+
+    #[test]
+    fn interim_joins_last_block() {
+        let mut t = Transcript::default();
+        t.push(vec![u(Some("A"), "Hello.", 0.0, 1.0)]);
+        t.set_interim(vec![u(Some("A"), "and then", 1.1, 1.5)]);
+        let b = t.blocks();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].interim, "and then");
+        t.set_interim(vec![u(Some("B"), "wait", 1.6, 2.0)]);
+        assert_eq!(t.blocks().len(), 2);
+    }
+
+    #[test]
+    fn names_and_export() {
+        let mut t = Transcript::default();
+        t.push(vec![u(Some("1"), "Hi.", 0.0, 1.0), u(Some("0"), "Hey.", 1.0, 2.0)]);
+        assert_eq!(t.speaker_name("1"), "Speaker 1");
+        assert_eq!(t.speaker_name("0"), "Speaker 2");
+        t.rename("1", "Alice");
+        let md = t.export(true, true);
+        assert!(md.starts_with("**Alice** [00:00]\nHi.\n\n**Speaker 2** [00:01]\nHey."), "{md}");
+        let txt = t.export(false, false);
+        assert_eq!(txt, "Alice: Hi.\n\nSpeaker 2: Hey.\n");
+    }
+
+    #[test]
+    fn cjk_joins_without_spaces() {
+        let mut t = Transcript::default();
+        t.push(vec![u(None, "你好。", 0.0, 1.0), u(None, "今天天氣很好。", 1.0, 2.0), u(None, "OK", 2.0, 2.5)]);
+        assert_eq!(t.blocks()[0].text, "你好。今天天氣很好。 OK");
+        assert_eq!(count_words("你好 world"), 3);
+        assert_eq!(t.export(false, false), "你好。今天天氣很好。 OK\n");
+    }
+
+    #[test]
+    fn clock_format() {
+        assert_eq!(clock(65.0), "01:05");
+        assert_eq!(clock(3725.0), "1:02:05");
+    }
+}

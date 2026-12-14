@@ -5,11 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{ACCENT, Btn, DIM, FOCUS, OK, REC, WARN, button, is_hover, panel, width, wrap};
-use crate::app::{Action, App, Item, Scope};
+use crate::app::{Action, App, Item, Nav, Scope};
+use crate::features::Status;
 use crate::providers::key_from;
 use crate::providers::schema::{Field, Kind, display_value, get_bool, get_str};
 
-const TABS_W: u16 = 20;
+const TABS_W: u16 = 22;
 const LABEL_W: u16 = 24;
 
 pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
@@ -33,17 +34,29 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     draw_hint(f, app, hint);
 }
 
+/// The sidebar: General, then providers and features in their own groups.
 fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
     let tab = app.settings.as_ref().map(|s| s.tab).unwrap_or(0);
     let active = app.cfg.provider_id();
-    let tabs = app.tabs();
-    for (i, t) in tabs.iter().enumerate() {
-        let y = r.y + 1 + i as u16 * 2;
+    let mut y = r.y + 1;
+    for entry in app.nav() {
+        let (scope, index, nested) = match entry {
+            Nav::Group(name) => {
+                y += 1;
+                if y < r.bottom() {
+                    let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+                    f.buffer_mut().set_string(r.x + 2, y, name.to_uppercase(), style);
+                }
+                y += 1;
+                continue;
+            }
+            Nav::Page { scope, index, nested } => (scope, index, nested),
+        };
         if y >= r.bottom() {
             break;
         }
         let row = Rect::new(r.x, y, r.width, 1);
-        let selected = i == tab;
+        let selected = index == tab;
         let hover = is_hover(app, row);
         let bg = if selected {
             FOCUS
@@ -52,11 +65,34 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
         } else {
             Color::Reset
         };
-        let name = t.as_ref().map(|p| p.name()).unwrap_or("General");
+        let (name, marker) = match &scope {
+            Scope::General => ("General", None),
+            Scope::Provider(id) => {
+                let p = app.provider_by_id(id).unwrap();
+                let m = if p.id() == active {
+                    Some((" ● ", OK))
+                } else if !app.has_key(p.as_ref()) {
+                    Some((" · ", DIM))
+                } else {
+                    None
+                };
+                (p.name(), m)
+            }
+            Scope::Feature(id) => {
+                let ft = app.feature_by_id(id).unwrap();
+                let m = match ft.status() {
+                    Status::On(_) => Some((" ● ", OK)),
+                    Status::Failed(_) => Some((" ! ", REC)),
+                    Status::Off => None,
+                };
+                (ft.name(), m)
+            }
+        };
+        let indent = if nested { "  " } else { "" };
         let mut spans = vec![
             Span::styled(if selected { "▌ " } else { "  " }, Style::new().fg(ACCENT).bg(bg)),
             Span::styled(
-                format!("{name:<12}"),
+                format!("{indent}{name:<13}"),
                 Style::new().bg(bg).fg(if selected { Color::White } else { Color::Gray }).add_modifier(if selected {
                     Modifier::BOLD
                 } else {
@@ -64,24 +100,21 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
                 }),
             ),
         ];
-        if let Some(p) = t {
-            if p.id() == active {
-                spans.push(Span::styled(" ● ", Style::new().fg(OK).bg(bg)));
-            } else if !app.has_key(p.as_ref()) {
-                spans.push(Span::styled(" · ", Style::new().fg(DIM).bg(bg)));
-            }
+        if let Some((m, color)) = marker {
+            spans.push(Span::styled(m, Style::new().fg(color).bg(bg)));
         }
         let used: u16 = spans.iter().map(|s| s.width() as u16).sum();
         spans.push(Span::styled(" ".repeat(r.width.saturating_sub(used) as usize), Style::new().bg(bg)));
         f.buffer_mut().set_line(r.x, y, &Line::from(spans), r.width);
-        app.hits.add(row, Action::Tab(i));
+        app.hits.add(row, Action::Tab(index));
+        y += 1;
     }
     let legend_y = r.bottom().saturating_sub(2);
-    if legend_y > r.y + 1 + tabs.len() as u16 * 2 {
+    if legend_y > y {
         f.buffer_mut().set_line(
             r.x + 2,
             legend_y,
-            &Line::from(vec![Span::styled("● ", Style::new().fg(OK)), Span::styled("in use", Style::new().fg(DIM))]),
+            &Line::from(vec![Span::styled("● ", Style::new().fg(OK)), Span::styled("in use / on", Style::new().fg(DIM))]),
             r.width,
         );
         f.buffer_mut().set_line(
@@ -181,6 +214,14 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
             };
             (p.name().to_string(), format!("Streaming speech to text{diar}"))
         }
+        Scope::Feature(id) => {
+            let ft = app.feature_by_id(id).unwrap();
+            (ft.name().to_string(), ft.description().to_string())
+        }
+    };
+    let feature_status = match &scope {
+        Scope::Feature(id) => app.feature_by_id(id).map(|ft| ft.status()),
+        _ => None,
     };
     let mut tl = vec![Span::styled(title, Style::new().fg(Color::White).add_modifier(Modifier::BOLD))];
     if let Scope::Provider(id) = &scope
@@ -188,14 +229,29 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
     {
         tl.push(Span::styled("  ● in use", Style::new().fg(OK)));
     }
-    f.buffer_mut().set_line(x, y, &Line::from(tl), r.width.saturating_sub(2));
-    f.buffer_mut().set_line(x, y + 1, &Line::from(Span::styled(sub, Style::new().fg(DIM))), r.width.saturating_sub(2));
+    if let Some(Status::On(_)) = &feature_status {
+        tl.push(Span::styled("  ● on", Style::new().fg(OK)));
+    }
+    let w = r.width.saturating_sub(2);
+    f.buffer_mut().set_line(x, y, &Line::from(tl), w);
+    f.buffer_mut().set_line(x, y + 1, &Line::from(Span::styled(sub, Style::new().fg(DIM))), w);
     y += 3;
+    match &feature_status {
+        Some(Status::On(m)) => {
+            f.buffer_mut().set_line(x, y - 1, &Line::from(Span::styled(m.clone(), Style::new().fg(OK))), w);
+            y += 1;
+        }
+        Some(Status::Failed(m)) => {
+            f.buffer_mut().set_line(x, y - 1, &Line::from(Span::styled(m.clone(), Style::new().fg(REC))), w);
+            y += 1;
+        }
+        _ => {}
+    }
 
     let help_h = 3u16;
     let fields: Vec<(usize, Field)> =
         items.iter().enumerate().filter_map(|(i, it)| if let Item::Field(f) = it { Some((i, f.clone())) } else { None }).collect();
-    let has_buttons = items.iter().any(|i| matches!(i, Item::TestKey));
+    let has_buttons = items.iter().any(|i| matches!(i, Item::Button(_)));
     let rows_avail = r.bottom().saturating_sub(y + help_h + 3 + if has_buttons { 2 } else { 0 }) as usize;
     // Scroll the field list to keep the focused row visible.
     let mut offset = app.settings.as_ref().map(|s| s.offset).unwrap_or(0);
@@ -259,17 +315,9 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
         let by = y;
         let mut bx = x + 1;
         for (i, it) in items.iter().enumerate() {
-            let (key, label) = match it {
-                Item::TestKey => ("t", "Test key"),
-                Item::UseProvider => ("", "Use this provider"),
-                _ => continue,
-            };
-            let in_use = matches!(&scope, Scope::Provider(id) if *id == app.cfg.provider_id());
-            if matches!(it, Item::UseProvider) && in_use {
-                continue;
-            }
+            let Item::Button(b) = it else { continue };
             let kind = if i == focus { Btn::Selected } else { Btn::Normal };
-            bx += button(f, app, bx, by, key, label, Action::Item(i), kind) + 2;
+            bx += button(f, app, bx, by, b.key, b.label, Action::Item(i), kind) + 2;
         }
         let _ = bx;
         y += 1;
@@ -301,8 +349,7 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
             h.push_str(how);
             h
         }
-        Some(Item::TestKey) => "Checks the API key with a small request to the provider.".to_string(),
-        Some(Item::UseProvider) => "Make this the provider used when you start recording.".to_string(),
+        Some(Item::Button(b)) => b.help.to_string(),
         None => String::new(),
     };
     let hy = r.bottom().saturating_sub(help_h);
@@ -314,13 +361,28 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
 
 fn draw_hint(f: &mut Frame, app: &App, r: Rect) {
     let editing = app.settings.as_ref().is_some_and(|s| s.editing.is_some());
-    let pairs: &[(&str, &str)] = if editing {
-        &[("Enter", "save"), ("Esc", "cancel"), ("Tab", "save & next"), ("Ctrl+U", "clear")]
+    let tab = app.settings.as_ref().map(|s| s.tab).unwrap_or(0);
+    let mut pairs: Vec<(String, String)> = if editing {
+        [("Enter", "save"), ("Esc", "cancel"), ("Tab", "save & next"), ("Ctrl+U", "clear")].map(|(k, d)| (k.into(), d.into())).to_vec()
     } else {
-        &[("↑↓", "move"), ("Enter", "edit"), ("←→", "change"), ("Tab", "next tab"), ("t", "test key"), ("v", "show keys"), ("Esc", "back")]
+        [("↑↓", "move"), ("Enter", "edit"), ("←→", "change"), ("Tab", "next page")].map(|(k, d)| (k.into(), d.into())).to_vec()
     };
+    if !editing {
+        let scope = app.tab_scope(tab);
+        for it in app.items(tab) {
+            if let Item::Button(b) = it
+                && !b.key.is_empty()
+            {
+                pairs.push((b.key.into(), b.label.to_lowercase()));
+            }
+        }
+        if matches!(scope, Scope::Provider(_)) {
+            pairs.push(("v".into(), "show keys".into()));
+        }
+        pairs.push(("Esc".into(), "back".into()));
+    }
     let mut spans = vec![Span::raw(" ")];
-    for (k, d) in pairs {
+    for (k, d) in &pairs {
         spans.push(Span::styled(k.to_string(), Style::new().fg(ACCENT)));
         spans.push(Span::styled(format!(" {d}   "), Style::new().fg(DIM)));
     }

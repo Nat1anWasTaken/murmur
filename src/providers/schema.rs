@@ -62,17 +62,36 @@ pub enum Kind {
     },
 }
 
+/// What the app has to do after a field's value changes. A field declares
+/// this itself, so the code that saves settings doesn't match on key names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Effect {
+    /// Nothing right away; the value is read the next time it's needed.
+    #[default]
+    None,
+    /// Restart a running recording so the change takes effect now.
+    RestartRecording,
+    /// Re-render the transcript view.
+    Rerender,
+}
+
 #[derive(Debug, Clone)]
 pub struct Field {
     pub key: &'static str,
     pub label: &'static str,
     pub help: &'static str,
     pub kind: Kind,
+    pub effect: Effect,
 }
 
 impl Field {
     pub fn new(key: &'static str, label: &'static str, help: &'static str, kind: Kind) -> Self {
-        Self { key, label, help, kind }
+        Self { key, label, help, kind, effect: Effect::None }
+    }
+
+    pub fn with_effect(mut self, effect: Effect) -> Self {
+        self.effect = effect;
+        self
     }
 
     pub fn secret(env: &'static str) -> Self {

@@ -122,7 +122,7 @@ cargo run -- --demo
 cargo run -- mcp --demo     # MCP over stdio with the scripted conversation
 ```
 
-CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests and a release build on Linux, macOS and Windows, system audio capture against a virtual sound card on each of them, a check on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and `cargo package`.
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings denied, tests and a release build on Linux, macOS and Windows, system audio capture against a virtual sound card on Linux and Windows, a check on the minimum supported Rust version (`rust-version` in `Cargo.toml`), and `cargo package`.
 
 Releases are automated with [release-plz](https://release-plz.dev). Every push to `main` updates a release PR that bumps the version and writes `CHANGELOG.md` from the [conventional commit](https://www.conventionalcommits.org) messages since the last release. Merging that PR publishes the new version to crates.io through Trusted Publishing, then tags `vX.Y.Z` and creates a GitHub release.
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.2...v0.1.3) - 2026-12-14
+
+### Added
+
+- auto save the transcript to one file as you record
+- *(ui)* give confirm dialog buttons explicit hotkeys
+- *(cli)* control the open window with mur status, transcript, start, stop, clear and rename-speaker
+
+### Other
+
+- Merge remote-tracking branch 'origin/main' into feat/cli-commands
+
 ## [0.1.2](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.1...v0.1.2) - 2026-12-14
 
 ### Added

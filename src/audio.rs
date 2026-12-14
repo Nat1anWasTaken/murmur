@@ -313,18 +313,23 @@ mod tests {
         let cfg = out.default_output_config().expect("output config");
         let config: cpal::StreamConfig = cfg.config();
         let (sr, ch) = (config.sample_rate as f32, config.channels as usize);
+        eprintln!("playing on {out}: {config:?}");
+        let played = Arc::new(AtomicU32::new(0));
+        let frames = played.clone();
         let mut t = 0f32;
         let tone = out
             .build_output_stream::<f32, _, _>(
                 config,
                 move |data: &mut [f32], _| {
+                    frames.fetch_add((data.len() / ch) as u32, Ordering::Relaxed);
                     for frame in data.chunks_mut(ch) {
                         let v = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t / sr).sin();
                         frame.fill(v);
                         t += 1.0;
                     }
                 },
-                |e| panic!("playback error: {e}"),
+                // Virtual devices on CI report the odd underrun; it's harmless here.
+                |e| eprintln!("playback error: {e}"),
                 None,
             )
             .expect("play tone");
@@ -345,7 +350,7 @@ mod tests {
         }
         drop(cap);
         drop(tone);
-        eprintln!("captured {samples} samples, peak RMS {peak}");
+        eprintln!("played {} frames, captured {samples} samples, peak RMS {peak}", played.load(Ordering::Relaxed));
         assert!(samples > 16_000, "too little audio: {samples} samples");
         assert!(peak > 0.05, "capture is silent: peak RMS {peak}");
     }

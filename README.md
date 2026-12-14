@@ -8,6 +8,8 @@
 
 <br />
 <div align="center">
+  <img src="docs/logo.svg" alt="murmur logo" width="80" height="80">
+
   <h3 align="center">murmur</h3>
 
   <p align="center">

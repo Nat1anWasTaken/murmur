@@ -1,0 +1,8 @@
+[workspace]
+# Tags look like v0.2.0 (single-crate repo, no package-name prefix).
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+changelog_update = true
+git_release_enable = true
+publish_timeout = "10m"
+pr_labels = ["release"]

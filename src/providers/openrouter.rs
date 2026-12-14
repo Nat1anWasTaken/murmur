@@ -57,10 +57,12 @@ impl Provider for OpenRouter {
                 "Setting the spoken language improves accuracy.",
                 Kind::Select { default: "", options: Choice::list(ISO), custom: true, dynamic: None },
             ),
-            Field::new("prompt", "Prompt", "Optional context or vocabulary for the model.", Kind::Text {
-                default: "",
-                placeholder: "e.g. Names: Nathan, Kubernetes",
-            }),
+            Field::new(
+                "prompt",
+                "Prompt",
+                "Optional context or vocabulary for the model.",
+                Kind::Text { default: "", placeholder: "e.g. Names: Nathan, Kubernetes" },
+            ),
             Field::new(
                 "threshold_db",
                 "Speech threshold (dB)",
@@ -136,12 +138,7 @@ impl Provider for OpenRouter {
 
     async fn run(&self, s: &Settings, audio: &mut AudioRx, sink: &EventSink) -> Result<()> {
         let key = api_key(s, ENV, "OpenRouter")?;
-        let cfg = Request {
-            key,
-            model: get_str(s, "model"),
-            language: get_str(s, "language"),
-            prompt: get_str(s, "prompt").trim().to_string(),
-        };
+        let cfg = Request { key, model: get_str(s, "model"), language: get_str(s, "language"), prompt: get_str(s, "prompt").trim().to_string() };
         let mut chunker = Chunker::new(RATE, get_int(s, "threshold_db") as f64, get_int(s, "silence_ms").max(200) as u64, get_float(s, "max_secs"));
         let client = http();
         sink.connected();

@@ -78,7 +78,13 @@ pub enum Btn {
 /// Draw a clickable button `[key label]` at (x, y). Returns its width.
 #[allow(clippy::too_many_arguments)]
 pub fn button(f: &mut Frame, app: &mut App, x: u16, y: u16, key: &str, label: &str, action: Action, kind: Btn) -> u16 {
-    let text_w = if key.is_empty() { width(label) + 2 } else if label.is_empty() { width(key) + 2 } else { width(key) + width(label) + 3 };
+    let text_w = if key.is_empty() {
+        width(label) + 2
+    } else if label.is_empty() {
+        width(key) + 2
+    } else {
+        width(key) + width(label) + 3
+    };
     let r = Rect::new(x, y, text_w, 1);
     let r = r.intersection(f.area());
     if r.width == 0 {

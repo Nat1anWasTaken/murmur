@@ -13,7 +13,10 @@ const SCRIPT: &[(&str, &str)] = &[
     ("0", "Okay, let's get started. Thanks everyone for joining the weekly sync."),
     ("1", "Happy to be here. I have a quick update on the transcription app before we dig into the roadmap."),
     ("0", "Sure, go ahead."),
-    ("1", "The streaming pipeline is working end to end. Deepgram, AssemblyAI and Speechmatics all return speaker labels, so the transcript shows who said what."),
+    (
+        "1",
+        "The streaming pipeline is working end to end. Deepgram, AssemblyAI and Speechmatics all return speaker labels, so the transcript shows who said what.",
+    ),
     ("2", "Nice. Does it handle people switching languages in the middle of a sentence?"),
     ("1", "With Nova-3 set to multilingual, yes. You pick that in the settings screen, per provider."),
     ("0", "Great. Let's make sure saving works before the release. Unsaved transcripts should never get lost on quit."),

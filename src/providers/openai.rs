@@ -152,8 +152,7 @@ impl Provider for OpenAi {
 
     async fn run(&self, s: &Settings, audio: &mut AudioRx, sink: &EventSink) -> Result<()> {
         let key = api_key(s, ENV, "OpenAI")?;
-        let mut ws =
-            ws::connect("wss://api.openai.com/v1/realtime?intent=transcription", &[("Authorization", format!("Bearer {key}"))]).await?;
+        let mut ws = ws::connect("wss://api.openai.com/v1/realtime?intent=transcription", &[("Authorization", format!("Bearer {key}"))]).await?;
         use futures::SinkExt;
         ws.send(json_msg(session_update(s))).await?;
         sink.connected();

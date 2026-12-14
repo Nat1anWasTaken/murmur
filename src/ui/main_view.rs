@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::{ACCENT, Btn, CHIP, CHIP_HOVER, DIM, OK, REC, TLine, WARN, button, is_hover, panel, speaker_color, width, wrap};
-use crate::app::{Action, App, RenderCache, Rec, fmt_num};
+use crate::app::{Action, App, Rec, RenderCache, fmt_num};
 use crate::providers::Diarization;
 use crate::transcript::clock;
 
@@ -81,7 +81,13 @@ fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         let mut spans = vec![];
         for i in 0..cells {
             let c = if i < filled && active {
-                if i >= 10 { REC } else if i >= 8 { WARN } else { OK }
+                if i >= 10 {
+                    REC
+                } else if i >= 8 {
+                    WARN
+                } else {
+                    OK
+                }
             } else {
                 Color::Indexed(238)
             };
@@ -197,7 +203,12 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) {
     }
     if total > h {
         let mut state = ScrollbarState::new(max + 1).position(start).viewport_content_length(h);
-        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None).track_symbol(Some("│")).thumb_style(Style::new().fg(Color::Gray)).track_style(Style::new().fg(Color::Indexed(237)));
+        let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_style(Style::new().fg(Color::Gray))
+            .track_style(Style::new().fg(Color::Indexed(237)));
         f.render_stateful_widget(sb, Rect::new(r.x, r.y + 1, r.width, r.height.saturating_sub(2)), &mut state);
     }
     if !app.follow {

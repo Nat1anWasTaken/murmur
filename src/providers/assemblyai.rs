@@ -67,12 +67,7 @@ impl Provider for AssemblyAi {
             ));
         }
         f.extend([
-            Field::new(
-                "language_codes",
-                "Languages",
-                LANG_HELP,
-                Kind::Tags { placeholder: "automatic (e.g. en, zh)" },
-            ),
+            Field::new("language_codes", "Languages", LANG_HELP, Kind::Tags { placeholder: "automatic (e.g. en, zh)" }),
             Field::new(
                 "mode",
                 "Turn detection",
@@ -95,13 +90,18 @@ impl Provider for AssemblyAi {
                 "Silence that always ends a turn. 0 uses the mode's default.",
                 Kind::Int { default: 0, min: 0, max: 10000, step: 160 },
             ),
-            Field::new("keyterms", "Key terms", "Words and names to recognize better, comma separated (up to 100).", Kind::Tags {
-                placeholder: "e.g. Kubernetes, Nathan",
-            }),
-            Field::new("prompt", "Context prompt", "Optional context about the conversation (not instructions).", Kind::Text {
-                default: "",
-                placeholder: "e.g. A weekly engineering standup",
-            }),
+            Field::new(
+                "keyterms",
+                "Key terms",
+                "Words and names to recognize better, comma separated (up to 100).",
+                Kind::Tags { placeholder: "e.g. Kubernetes, Nathan" },
+            ),
+            Field::new(
+                "prompt",
+                "Context prompt",
+                "Optional context about the conversation (not instructions).",
+                Kind::Text { default: "", placeholder: "e.g. A weekly engineering standup" },
+            ),
             Field::new("filter_profanity", "Profanity filter", "Mask profanity in the transcript.", Kind::Bool { default: false }),
         ]);
         f
@@ -128,11 +128,7 @@ impl Provider for AssemblyAi {
             .await?;
         if matches!(resp.status().as_u16(), 404 | 405) {
             // Older token endpoint.
-            let resp = http()
-                .get("https://streaming.assemblyai.com/v3/token?expires_in_seconds=60")
-                .header("Authorization", &key)
-                .send()
-                .await?;
+            let resp = http().get("https://streaming.assemblyai.com/v3/token?expires_in_seconds=60").header("Authorization", &key).send().await?;
             check(resp).await?;
         } else {
             check(resp).await?;

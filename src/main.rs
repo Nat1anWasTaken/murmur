@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 const HELP: &str = "murmur: real-time transcription in your terminal
 
-Usage: murmur [--demo]
+Usage: mur [--demo]
 
   --demo        Try the interface with a scripted conversation (no API key, no mic)
   -h, --help    Show this help
@@ -62,7 +62,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(file)
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MURMUR_LOG").unwrap_or_else(|_| "murmur=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("MURMUR_LOG").unwrap_or_else(|_| concat!(env!("CARGO_CRATE_NAME"), "=info").into()),
+        )
         .init();
 
     let providers = providers::registry(demo);

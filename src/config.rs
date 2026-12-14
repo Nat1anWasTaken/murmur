@@ -129,17 +129,19 @@ impl Config {
 pub fn expand_home(p: &str) -> PathBuf {
     let p = p.trim();
     if let Some(rest) = p.strip_prefix("~/").or_else(|| (p == "~").then_some(""))
-        && let Some(h) = dirs::home_dir() {
-            return h.join(rest);
-        }
+        && let Some(h) = dirs::home_dir()
+    {
+        return h.join(rest);
+    }
     PathBuf::from(p)
 }
 
 pub fn tilde(p: &Path) -> String {
     if let Some(h) = dirs::home_dir()
-        && let Ok(rest) = p.strip_prefix(&h) {
-            return format!("~/{}", rest.display());
-        }
+        && let Ok(rest) = p.strip_prefix(&h)
+    {
+        return format!("~/{}", rest.display());
+    }
     p.display().to_string()
 }
 

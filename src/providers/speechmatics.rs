@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::languages::SPEECHMATICS;
 use super::schema::{Choice, Field, Kind, get_bool, get_float, get_int, get_list, get_str};
 use super::ws::{self, Flow, WsHandler, json_msg};
-use super::{AudioRx, Diarization, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
+use super::{AudioRx, EventSink, Provider, Settings, Utt, api_key, check, http, pcm_bytes};
 
 pub struct Speechmatics;
 
@@ -116,8 +116,8 @@ impl Provider for Speechmatics {
         if is_multi_model(&model) { format!("{model} · multi") } else { format!("{model} · {}", get_str(s, "language")) }
     }
 
-    fn diarization(&self, s: &Settings) -> Diarization {
-        if get_bool(s, "diarization") { Diarization::On } else { Diarization::Off }
+    fn speaker_labels_key(&self) -> Option<&'static str> {
+        Some("diarization")
     }
 
     async fn test_key(&self, s: &Settings) -> Result<String> {

@@ -70,6 +70,9 @@ jobs:
   system-audio:
     name: System audio (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Hosted macOS VMs can't grant system audio recording permission, so a
+    # failure there is informational; the process tap is tested on real Macs.
+    continue-on-error: ${{ runner.os == 'macOS' }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +84,22 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       # A virtual sound card: PulseAudio's null sink, Background Music or VB-CABLE.
       - uses: LABSN/sound-ci-helpers@v1
+      - name: Use Background Music as the output
+        if: runner.os == 'macOS'
+        run: |
+          brew install switchaudio-osx
+          SwitchAudioSource -a -t output
+          SwitchAudioSource -t output -s "Background Music"
+      - name: Unmute the output
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Install-Module AudioDeviceCmdlets -Force -Scope CurrentUser
+          Get-AudioDevice -List | Format-Table -AutoSize Index, Default, Type, Name
+          "Before: volume $(Get-AudioDevice -PlaybackVolume), muted $(Get-AudioDevice -PlaybackMute)"
+          Set-AudioDevice -PlaybackMute $false
+          Set-AudioDevice -PlaybackVolume 100
+          "After: volume $(Get-AudioDevice -PlaybackVolume), muted $(Get-AudioDevice -PlaybackMute)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked system_audio -- --ignored --nocapture

@@ -149,7 +149,7 @@ impl Transcript {
         for s in &self.segments {
             let new_para = match out.last() {
                 None => true,
-                Some(b) => b.speaker != s.speaker || s.start - last_end >= PARAGRAPH_GAP || b.text.chars().count() > PARAGRAPH_MAX_CHARS,
+                Some(b) => breaks_paragraph(&b.speaker, last_end, &b.text, &s.speaker, s.start),
             };
             if new_para {
                 out.push(Block { speaker: s.speaker.clone(), start: s.start, text: s.text.trim().to_string(), interim: String::new() });
@@ -195,6 +195,77 @@ impl Transcript {
             }
         }
         out.trim_end().to_string() + "\n"
+    }
+}
+
+/// Whether a final segment by `speaker` starting at `start` opens a new
+/// paragraph after one by `prev_speaker` that ended at `prev_end`.
+fn breaks_paragraph(prev_speaker: &Option<String>, prev_end: f64, prev_text: &str, speaker: &Option<String>, start: f64) -> bool {
+    prev_speaker != speaker || start - prev_end >= PARAGRAPH_GAP || prev_text.chars().count() > PARAGRAPH_MAX_CHARS
+}
+
+/// Builds the same text as [`Transcript::export`] one final segment at a
+/// time, for printing a live transcript as it grows: text written earlier
+/// never changes. Two differences: a renamed speaker keeps the old name in
+/// paragraphs already written, and segments without a speaker are labelled
+/// "Unknown" only once some speaker has been seen.
+pub struct ExportStream {
+    markdown: bool,
+    timestamps: bool,
+    any_speaker: bool,
+    para: Option<OpenParagraph>,
+}
+
+struct OpenParagraph {
+    speaker: Option<String>,
+    end: f64,
+    text: String,
+}
+
+impl ExportStream {
+    pub fn new(markdown: bool, timestamps: bool) -> Self {
+        Self { markdown, timestamps, any_speaker: false, para: None }
+    }
+
+    /// The text to write for the next segment. `name` is the display name
+    /// of `speaker`.
+    pub fn push(&mut self, speaker: Option<&str>, name: Option<&str>, text: &str, start: f64, end: f64) -> String {
+        let text = text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        self.any_speaker |= speaker.is_some();
+        let speaker = speaker.map(String::from);
+        if let Some(p) = &mut self.para
+            && !breaks_paragraph(&p.speaker, p.end, &p.text, &speaker, start)
+        {
+            let before = p.text.len();
+            join(&mut p.text, text);
+            p.end = end;
+            return p.text[before..].to_string();
+        }
+        let lead = if self.para.is_some() { "\n\n" } else { "" };
+        let who = match (name, self.any_speaker) {
+            (Some(n), _) => Some(n.to_string()),
+            (None, true) => Some("Unknown".to_string()),
+            (None, false) => None,
+        };
+        let ts = if self.timestamps { format!("[{}]", clock(start)) } else { String::new() };
+        let head = match (self.markdown, who) {
+            (true, Some(w)) if ts.is_empty() => format!("**{w}**\n"),
+            (true, Some(w)) => format!("**{w}** {ts}\n"),
+            (false, Some(w)) if ts.is_empty() => format!("{w}: "),
+            (false, Some(w)) => format!("{ts} {w}: "),
+            (_, None) if ts.is_empty() => String::new(),
+            (_, None) => format!("{ts} "),
+        };
+        self.para = Some(OpenParagraph { speaker, end, text: text.to_string() });
+        format!("{lead}{head}{text}")
+    }
+
+    /// What ends the output: a newline, once anything was written.
+    pub fn finish(&self) -> &'static str {
+        if self.para.is_some() { "\n" } else { "" }
     }
 }
 
@@ -292,6 +363,39 @@ mod tests {
         assert_eq!(t.blocks()[0].text, "你好。今天天氣很好。 OK");
         assert_eq!(count_words("你好 world"), 3);
         assert_eq!(t.export(false, false), "你好。今天天氣很好。 OK\n");
+    }
+
+    /// Streams `segs` and checks the result against a full export.
+    fn stream_matches_export(segs: Vec<Utt>, markdown: bool, timestamps: bool) {
+        let mut t = Transcript::default();
+        t.push(segs.clone());
+        t.rename("A", "Alice");
+        let mut s = ExportStream::new(markdown, timestamps);
+        let mut out = String::new();
+        for u in &segs {
+            let name = u.speaker.as_deref().map(|k| t.speaker_name(k));
+            out.push_str(&s.push(u.speaker.as_deref(), name.as_deref(), &u.text, u.start, u.end));
+        }
+        out.push_str(s.finish());
+        assert_eq!(out, t.export(markdown, timestamps), "markdown={markdown} timestamps={timestamps}");
+    }
+
+    #[test]
+    fn export_stream_writes_what_export_does() {
+        let talk = vec![
+            u(Some("A"), "Hello.", 0.0, 1.0),
+            u(Some("A"), "How are you?", 1.2, 2.0),
+            u(Some("B"), "Fine.", 2.5, 3.0),
+            u(Some("B"), "Later.", 9.0, 10.0),
+            u(Some("B"), "你好。", 10.1, 10.5),
+            u(Some("B"), "今天", 10.6, 11.0),
+        ];
+        let anonymous = vec![u(None, "One.", 0.0, 1.0), u(None, "Two.", 1.1, 2.0), u(None, "Three.", 70.0, 71.0)];
+        for (markdown, timestamps) in [(false, false), (false, true), (true, false), (true, true)] {
+            stream_matches_export(talk.clone(), markdown, timestamps);
+            stream_matches_export(anonymous.clone(), markdown, timestamps);
+        }
+        assert_eq!(ExportStream::new(false, false).finish(), "", "nothing written, no newline");
     }
 
     #[test]

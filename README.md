@@ -151,7 +151,7 @@ Everything is clickable: header chips, footer buttons, settings rows and dialog 
 | s | Save to a file (`.md` for Markdown, anything else is plain text). With auto save on, this picks a different file to keep saving to. |
 | x | Clear |
 | r | Rename a speaker (or click its label) |
-| p / d | Switch provider / input device |
+| p / d | Switch provider / input devices |
 | l / t | Speaker labels / timestamps on or off |
 | , | Settings |
 | ↑↓ j k, wheel, PgUp PgDn, g | Scroll; the view stops following live text until you press End or click ↓ Live |
@@ -163,7 +163,9 @@ Settings has a page for General, one per provider under **Providers**, and one p
 
 ### System audio
 
-To transcribe system audio (a call or a video), press `d` and pick **System audio**. It records whatever plays on your default output, with no extra drivers:
+To transcribe system audio (a call or a video), press `d`, check **System audio** with Space and press Enter. It records whatever plays on your default output, with no extra drivers. Check your microphone too to record both sides of a call: every checked input is mixed into one stream.
+
+System audio works on:
 
 - **macOS** 14.6 or later. The first recording asks to let your terminal app record system audio; if you denied it, enable it in System Settings → Privacy & Security → Screen & System Audio Recording. If the output is a headset that is also your microphone (one device for both), switch the output to another device first. On older macOS, use a loopback device such as [BlackHole](https://github.com/ExistentialAudio/BlackHole) and pick that device.
 - **Windows** uses WASAPI loopback.
@@ -227,7 +229,7 @@ Settings live in `~/.config/murmur/config.toml` (or `$XDG_CONFIG_HOME/murmur/con
 ```toml
 [general]
 provider = "deepgram"
-device = ""                       # empty = system default, "@system" = system audio
+device = ["", "@system"]          # inputs, mixed together: "" = system default, "@system" = system audio
 save_dir = "~/Documents/Transcripts"
 export_format = "md"
 auto_save = true                  # keep the transcript saved to save_dir as you record

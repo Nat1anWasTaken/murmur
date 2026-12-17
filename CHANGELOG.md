@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.4...v0.1.5) - 2026-12-17
+
+### Added
+
+- record from several input devices at once, mixed together
+
+### Other
+
+- describe picking several inputs, such as a mic and system audio
+
 ## [0.1.4](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.3...v0.1.4) - 2026-12-14
 
 ### Added

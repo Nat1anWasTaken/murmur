@@ -106,6 +106,7 @@ fn picker(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(Modal::Picker(p)) = &app.modal else { return };
     let visible = p.visible();
     let (title, filter, loading, current, refreshable) = (p.title.clone(), p.filter.clone(), p.loading, p.current.clone(), p.refreshable);
+    let (multi, checked) = (p.multi, p.checked.clone());
     let mut selected = p.selected.min(visible.len().saturating_sub(1));
     let w = 66u16.min(area.width.saturating_sub(4));
     let list_h = (visible.len() as u16).clamp(3, area.height.saturating_sub(10).max(3));
@@ -145,7 +146,12 @@ fn picker(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let is_sel = i == selected;
         let bg = if is_sel { FOCUS } else { Color::Indexed(234) };
-        let mark = if c.value == current { "✓ " } else { "  " };
+        let mark = match (multi, checked.contains(&c.value)) {
+            (true, true) => "[✓] ",
+            (true, false) => "[ ] ",
+            (false, _) if c.value == current => "✓ ",
+            (false, _) => "  ",
+        };
         let mut spans = vec![
             Span::styled(if is_sel { "▸" } else { " " }, Style::new().fg(ACCENT).bg(bg)),
             Span::styled(mark, Style::new().fg(super::OK).bg(bg)),
@@ -167,15 +173,19 @@ fn picker(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Footer
     let fy = inner.bottom().saturating_sub(1);
-    let hint = Line::from(vec![
-        Span::styled("↑↓", Style::new().fg(ACCENT)),
-        Span::styled(" choose  ", Style::new().fg(DIM)),
-        Span::styled("Enter", Style::new().fg(ACCENT)),
-        Span::styled(" select  ", Style::new().fg(DIM)),
-        Span::styled("Esc", Style::new().fg(ACCENT)),
-        Span::styled(" cancel", Style::new().fg(DIM)),
-    ]);
+    let keys: &[(&str, &str)] = if multi {
+        &[("↑↓", " choose  "), ("Space", " check  "), ("Esc", " cancel")]
+    } else {
+        &[("↑↓", " choose  "), ("Enter", " select  "), ("Esc", " cancel")]
+    };
+    let hint = Line::from(
+        keys.iter().flat_map(|(k, what)| [Span::styled(*k, Style::new().fg(ACCENT)), Span::styled(*what, Style::new().fg(DIM))]).collect::<Vec<_>>(),
+    );
     f.buffer_mut().set_line(x, fy, &hint, iw);
+    if multi {
+        let bw = width("Apply") + width("Enter") + 3;
+        button(f, app, inner.right().saturating_sub(bw + 1), fy, "Enter", "Apply", Action::PickerApply, Btn::Selected);
+    }
     if refreshable {
         let label = if loading { "Loading…" } else { "Refresh" };
         let bw = width(label) + width("Ctrl+R") + 3;

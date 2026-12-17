@@ -56,6 +56,12 @@ pub enum Kind {
         /// Options can also be fetched at runtime from this source.
         dynamic: Option<&'static str>,
     },
+    /// Any number of choices, stored as a list of their values.
+    MultiSelect {
+        options: Vec<Choice>,
+        /// Options can also be listed at runtime from this source.
+        dynamic: Option<&'static str>,
+    },
     /// A list of strings, edited as comma-separated text.
     Tags {
         placeholder: &'static str,
@@ -155,7 +161,7 @@ impl Field {
             Kind::Int { default, .. } => Value::Integer(*default),
             Kind::Float { default, .. } => Value::Float(*default),
             Kind::Select { default, .. } => Value::String((*default).into()),
-            Kind::Tags { .. } => Value::Array(vec![]),
+            Kind::Tags { .. } | Kind::MultiSelect { .. } => Value::Array(vec![]),
         }
     }
 }
@@ -174,7 +180,13 @@ pub fn fill_defaults(fields: &[Field], t: &mut Table) {
                 t.insert(f.key.into(), Value::Float(v));
                 true
             }
-            (Some(Value::Array(_)), Kind::Tags { .. }) => true,
+            (Some(Value::Array(_)), Kind::Tags { .. } | Kind::MultiSelect { .. }) => true,
+            // A single value from before the field took several.
+            (Some(Value::String(v)), Kind::MultiSelect { .. }) => {
+                let v = Value::Array(vec![Value::String(v.clone())]);
+                t.insert(f.key.into(), v);
+                true
+            }
             _ => false,
         };
         if !ok {
@@ -210,6 +222,11 @@ pub fn get_list(t: &Table, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A multi-select's values, kept as stored (an empty string is a value too).
+pub fn get_values(t: &Table, key: &str) -> Vec<String> {
+    t.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+}
+
 pub fn parse_tags(text: &str) -> Value {
     Value::Array(text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::String(s.into())).collect())
 }
@@ -235,5 +252,10 @@ pub fn display_value(f: &Field, t: &Table) -> String {
             options.iter().find(|c| c.value == v).map(|c| c.label.clone()).unwrap_or(v)
         }
         Kind::Tags { .. } => get_list(t, f.key).join(", "),
+        Kind::MultiSelect { options, .. } => get_values(t, f.key)
+            .iter()
+            .map(|v| options.iter().find(|c| c.value == *v).map_or(v.as_str(), |c| &c.label))
+            .collect::<Vec<_>>()
+            .join(", "),
     }
 }

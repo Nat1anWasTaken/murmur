@@ -8,7 +8,7 @@ use super::{ACCENT, Btn, DIM, FOCUS, OK, REC, WARN, button, is_hover, panel, wid
 use crate::app::{Action, App, Item, Nav, Scope};
 use crate::features::Status;
 use crate::providers::key_from;
-use crate::providers::schema::{Field, Kind, display_value, get_bool, get_str};
+use crate::providers::schema::{Field, Kind, display_value, get_bool, get_str, get_values};
 
 const TABS_W: u16 = 22;
 const LABEL_W: u16 = 24;
@@ -203,6 +203,18 @@ fn value_spans(app: &App, f: &Field, scope: &Scope, reveal: bool) -> Vec<Span<'s
             Span::styled(display_value(f, &t), Style::new().fg(Color::White)),
             Span::styled(" ›", Style::new().fg(DIM)),
         ],
+        Kind::MultiSelect { .. } => {
+            let opts = app.options_for(f);
+            let labels: Vec<String> =
+                get_values(&t, f.key).iter().map(|v| opts.iter().find(|c| c.value == *v).map_or_else(|| v.clone(), |c| c.label.clone())).collect();
+            let mut s = if labels.is_empty() {
+                vec![Span::styled(opts.first().map_or("Default".into(), |c| c.label.clone()), Style::new().fg(DIM))]
+            } else {
+                vec![Span::styled(labels.join(" + "), Style::new().fg(Color::White))]
+            };
+            s.push(Span::styled("  ▾", Style::new().fg(ACCENT)));
+            s
+        }
         Kind::Select { .. } => {
             let v = get_str(&t, f.key);
             let opts = app.options_for(f);
@@ -370,6 +382,7 @@ fn draw_form(f: &mut Frame, app: &mut App, r: Rect) {
                 Kind::Bool { .. } => "Enter or click toggles.",
                 Kind::Select { custom: true, .. } => "Enter opens the list; type to filter or enter your own value.",
                 Kind::Select { .. } => "Enter opens the list; ←/→ cycles.",
+                Kind::MultiSelect { .. } => "Enter opens the list; Space checks as many as you like.",
                 Kind::Int { .. } | Kind::Float { .. } => "←/→ adjusts, Enter types a value.",
                 Kind::Secret { .. } => "Enter to edit or paste; v shows or hides keys.",
                 Kind::Tags { .. } => "Enter to edit; separate entries with commas.",

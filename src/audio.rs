@@ -6,8 +6,9 @@
 //! Audio process tap on macOS 14.6+, WASAPI loopback on Windows, and the
 //! default sink's monitor source on Linux (PulseAudio or PipeWire).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
@@ -49,25 +50,26 @@ pub fn default_input_name() -> Option<String> {
 pub struct Capture {
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
-    pub device: String,
-    /// The requested device wasn't found, so the default one is recording.
-    pub fell_back: bool,
+    /// What each input records from.
+    pub devices: Vec<String>,
+    /// Requested devices that weren't found, so the default one records instead.
+    pub missing: Vec<String>,
 }
 
 impl Capture {
-    /// Start capturing. `device` is a name from `list_input_devices`,
-    /// [`SYSTEM_AUDIO`], or empty for the system default.
-    pub fn start(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
+    /// Start capturing from every device in `devices`, mixed into one stream.
+    /// Each is a name from `list_input_devices`, [`SYSTEM_AUDIO`], or empty
+    /// for the system default.
+    pub fn start(devices: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String>>();
-        let wanted = device;
-        let device = device.to_string();
-        // cpal streams aren't Send on every platform, so the stream lives on its own thread.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Vec<String>, Vec<String>)>>();
+        let wanted = if devices.is_empty() { vec![String::new()] } else { devices.to_vec() };
+        // cpal streams aren't Send on every platform, so the streams live on their own thread.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
-            let stream = match open(&device, rate, tx, level.clone()) {
-                Ok((s, name)) => {
-                    let _ = ready_tx.send(Ok(name));
-                    s
+            let streams = match open_all(&wanted, rate, tx, level.clone()) {
+                Ok((streams, names, missing)) => {
+                    let _ = ready_tx.send(Ok((names, missing)));
+                    streams
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -75,12 +77,11 @@ impl Capture {
                 }
             };
             let _ = stop_rx.recv();
-            drop(stream);
+            drop(streams);
             level.set(0.0);
         })?;
-        let name = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
-        let fell_back = !wanted.is_empty() && wanted != SYSTEM_AUDIO && name != wanted;
-        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), device: name, fell_back })
+        let (devices, missing) = ready_rx.recv().map_err(|_| anyhow!("audio thread exited"))??;
+        Ok(Capture { stop: Some(stop_tx), thread: Some(thread), devices, missing })
     }
 }
 
@@ -93,10 +94,50 @@ impl Drop for Capture {
     }
 }
 
-fn open(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+type Opened = (Vec<cpal::Stream>, Vec<String>, Vec<String>);
+
+fn open_all(wanted: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Opened> {
     let host = cpal::default_host();
+    let mut sources: Vec<Source> = Vec::new();
+    let mut missing = Vec::new();
+    for w in wanted {
+        let src = resolve(&host, w)?;
+        if !w.is_empty() && w != SYSTEM_AUDIO && src.name != *w {
+            missing.push(w.clone());
+        }
+        // A missing device falls back to the default, which may be picked already.
+        if !sources.iter().any(|s| s.name == src.name) {
+            sources.push(src);
+        }
+    }
+    let out = Output::new(rate, tx, level);
+    let mut sinks: Vec<Sink> = if sources.len() == 1 {
+        vec![Sink::Direct(out)]
+    } else {
+        let mixer = Arc::new(Mutex::new(Mixer::new(sources.len(), rate, out)));
+        (0..sources.len()).map(|i| Sink::Mixed(mixer.clone(), i)).collect()
+    };
+    let mut streams = Vec::new();
+    let mut names = Vec::new();
+    for (src, sink) in sources.into_iter().zip(sinks.drain(..)) {
+        streams.push(start(&src, rate, sink).with_context(|| src.context.clone())?);
+        names.push(src.name);
+    }
+    Ok((streams, names, missing))
+}
+
+/// A device ready to open.
+struct Source {
+    dev: cpal::Device,
+    name: String,
+    cfg: cpal::SupportedStreamConfig,
+    /// What to say if it won't open.
+    context: String,
+}
+
+fn resolve(host: &cpal::Host, device: &str) -> Result<Source> {
     if device == SYSTEM_AUDIO {
-        return open_system(&host, rate, tx, level);
+        return resolve_system(host);
     }
     let dev = if device.is_empty() {
         host.default_input_device().context("no input device found")?
@@ -108,14 +149,13 @@ fn open(device: &str, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Re
     };
     let name = dev.to_string();
     let cfg = dev.default_input_config().with_context(|| format!("can't read the format of \"{name}\""))?;
-    let stream = start(&dev, &name, cfg, rate, tx, level)
-        .with_context(|| format!("can't open \"{name}\" (on macOS, allow microphone access for your terminal app)"))?;
-    Ok((stream, name))
+    let context = format!("can't open \"{name}\" (on macOS, allow microphone access for your terminal app)");
+    Ok(Source { dev, name, cfg, context })
 }
 
-/// Open a loopback capture of the default output device.
+/// A loopback capture of the default output device.
 #[cfg(not(target_os = "linux"))]
-fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+fn resolve_system(host: &cpal::Host) -> Result<Source> {
     // On macOS and Windows, cpal turns an input stream on an output device
     // into a loopback capture (a process tap or WASAPI loopback).
     let dev = host.default_output_device().context("no output device to record from")?;
@@ -134,13 +174,12 @@ fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: 
     } else {
         ""
     };
-    let stream = start(&dev, &name, cfg, rate, tx, level).with_context(|| format!("can't record system audio{hint}"))?;
-    Ok((stream, name))
+    Ok(Source { dev, name, cfg, context: format!("can't record system audio{hint}") })
 }
 
-/// Open the monitor source of the default sink.
+/// The monitor source of the default sink.
 #[cfg(target_os = "linux")]
-fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<(cpal::Stream, String)> {
+fn resolve_system(host: &cpal::Host) -> Result<Source> {
     let unsupported = || anyhow!("can't record system audio: it needs PulseAudio or PipeWire (with pipewire-pulse)");
     if host.id() != cpal::HostId::PulseAudio {
         return Err(unsupported());
@@ -152,48 +191,39 @@ fn open_system(host: &cpal::Host, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: 
         host.input_devices()?.find(|d| d.id().is_ok_and(|id| id.id() == monitor)).with_context(|| format!("can't find the monitor of \"{sink}\""))?;
     let name = format!("System audio ({sink})");
     let cfg = dev.default_input_config().with_context(|| format!("can't read the format of \"{dev}\""))?;
-    let stream = start(&dev, &name, cfg, rate, tx, level).context("can't record system audio")?;
-    Ok((stream, name))
+    Ok(Source { dev, name, cfg, context: "can't record system audio".into() })
 }
 
-fn start(
-    dev: &cpal::Device,
-    name: &str,
-    cfg: cpal::SupportedStreamConfig,
-    rate: u32,
-    tx: mpsc::Sender<Vec<i16>>,
-    level: Level,
-) -> Result<cpal::Stream> {
-    let format = cfg.sample_format();
-    let config: cpal::StreamConfig = cfg.config();
+fn start(src: &Source, rate: u32, sink: Sink) -> Result<cpal::Stream> {
+    let (dev, name) = (&src.dev, &src.name);
+    let format = src.cfg.sample_format();
+    let config: cpal::StreamConfig = src.cfg.config();
     tracing::info!("capture from {name}: {config:?} {format:?} -> {rate} Hz");
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(dev, config, rate, tx, level),
-        SampleFormat::I16 => build::<i16>(dev, config, rate, tx, level),
-        SampleFormat::I32 => build::<i32>(dev, config, rate, tx, level),
-        SampleFormat::U16 => build::<u16>(dev, config, rate, tx, level),
-        SampleFormat::F64 => build::<f64>(dev, config, rate, tx, level),
-        SampleFormat::I8 => build::<i8>(dev, config, rate, tx, level),
-        SampleFormat::U8 => build::<u8>(dev, config, rate, tx, level),
-        SampleFormat::I24 => build::<cpal::I24>(dev, config, rate, tx, level),
-        SampleFormat::U24 => build::<cpal::U24>(dev, config, rate, tx, level),
+        SampleFormat::F32 => build::<f32>(dev, config, rate, sink),
+        SampleFormat::I16 => build::<i16>(dev, config, rate, sink),
+        SampleFormat::I32 => build::<i32>(dev, config, rate, sink),
+        SampleFormat::U16 => build::<u16>(dev, config, rate, sink),
+        SampleFormat::F64 => build::<f64>(dev, config, rate, sink),
+        SampleFormat::I8 => build::<i8>(dev, config, rate, sink),
+        SampleFormat::U8 => build::<u8>(dev, config, rate, sink),
+        SampleFormat::I24 => build::<cpal::I24>(dev, config, rate, sink),
+        SampleFormat::U24 => build::<cpal::U24>(dev, config, rate, sink),
         other => Err(anyhow!("unsupported sample format {other:?}")),
     }?;
     stream.play().with_context(|| format!("can't start \"{name}\""))?;
     Ok(stream)
 }
 
-fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<cpal::Stream>
+fn build<T>(dev: &cpal::Device, config: cpal::StreamConfig, rate: u32, mut sink: Sink) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = config.channels.max(1) as usize;
     let mut rs = Resampler::new(config.sample_rate, rate);
-    let chunk = (rate / 20) as usize;
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut out: Vec<f32> = Vec::with_capacity(4096);
-    let mut pending: Vec<i16> = Vec::with_capacity(chunk * 2);
     let stream = dev.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], _| {
@@ -204,20 +234,92 @@ where
             }
             out.clear();
             rs.process(&mono, &mut out);
-            for &s in &out {
-                pending.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
-                if pending.len() >= chunk {
-                    let sq: f32 = pending.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum();
-                    level.set((sq / pending.len() as f32).sqrt());
-                    // Never block the audio thread; drop audio if the network falls far behind.
-                    let _ = tx.try_send(std::mem::replace(&mut pending, Vec::with_capacity(chunk * 2)));
-                }
-            }
+            sink.push(&out);
         },
         |e| tracing::error!("audio stream error: {e}"),
         None,
     )?;
     Ok(stream)
+}
+
+/// Where one input's resampled audio goes.
+enum Sink {
+    /// Straight out, when it's the only input.
+    Direct(Output),
+    /// Into a mixer, as input `usize`.
+    Mixed(Arc<Mutex<Mixer>>, usize),
+}
+
+impl Sink {
+    fn push(&mut self, samples: &[f32]) {
+        match self {
+            Sink::Direct(o) => o.push(samples),
+            Sink::Mixed(m, i) => m.lock().unwrap_or_else(|e| e.into_inner()).push(*i, samples),
+        }
+    }
+}
+
+/// Cuts audio into ~50 ms PCM16 chunks for the provider and sets the level.
+struct Output {
+    chunk: usize,
+    pending: Vec<i16>,
+    tx: mpsc::Sender<Vec<i16>>,
+    level: Level,
+}
+
+impl Output {
+    fn new(rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Self {
+        let chunk = (rate / 20) as usize;
+        Self { chunk, pending: Vec::with_capacity(chunk * 2), tx, level }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        for &s in samples {
+            self.pending.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+            if self.pending.len() >= self.chunk {
+                let sq: f32 = self.pending.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum();
+                self.level.set((sq / self.pending.len() as f32).sqrt());
+                // Never block the audio thread; drop audio if the network falls far behind.
+                let _ = self.tx.try_send(std::mem::replace(&mut self.pending, Vec::with_capacity(self.chunk * 2)));
+            }
+        }
+    }
+}
+
+/// Sums several inputs into one. Each device delivers on its own clock, so
+/// samples wait until every input has caught up. An input that falls too far
+/// behind (Windows loopback sends nothing while nothing plays, and clocks
+/// drift) is filled with silence so it doesn't hold up the others.
+struct Mixer {
+    queues: Vec<VecDeque<f32>>,
+    max_lag: usize,
+    mixed: Vec<f32>,
+    out: Output,
+}
+
+impl Mixer {
+    fn new(inputs: usize, rate: u32, out: Output) -> Self {
+        Self { queues: vec![VecDeque::new(); inputs], max_lag: (rate / 4) as usize, mixed: Vec::new(), out }
+    }
+
+    fn push(&mut self, input: usize, samples: &[f32]) {
+        self.queues[input].extend(samples);
+        let longest = self.queues.iter().map(VecDeque::len).max().unwrap_or(0);
+        if longest > self.max_lag {
+            for q in &mut self.queues {
+                q.resize(longest, 0.0);
+            }
+        }
+        let n = self.queues.iter().map(VecDeque::len).min().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        self.mixed.clear();
+        for _ in 0..n {
+            self.mixed.push(self.queues.iter_mut().filter_map(VecDeque::pop_front).sum());
+        }
+        self.out.push(&self.mixed);
+    }
 }
 
 /// Streaming resampler: windowed-sinc low-pass then linear interpolation.
@@ -350,8 +452,8 @@ mod tests {
         tone.play().unwrap();
 
         let (tx, mut rx) = mpsc::channel(1024);
-        let cap = Capture::start(SYSTEM_AUDIO, 16_000, tx, Level::default()).expect("start system audio capture");
-        eprintln!("capturing from {}", cap.device);
+        let cap = Capture::start(&[SYSTEM_AUDIO.into()], 16_000, tx, Level::default()).expect("start system audio capture");
+        eprintln!("capturing from {:?}", cap.devices);
         let (mut peak, mut samples) = (0f32, 0usize);
         let end = Instant::now() + Duration::from_secs(3);
         while Instant::now() < end {
@@ -371,6 +473,27 @@ mod tests {
         if !std::env::var("MUR_TEST_SILENT_OUTPUT").is_ok_and(|v| v == "1") {
             assert!(peak > 0.05, "capture is silent: peak RMS {peak}");
         }
+    }
+
+    #[test]
+    fn mixer_sums_inputs_and_fills_a_stalled_one() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut m = Mixer::new(2, 16_000, Output::new(16_000, tx, Level::default()));
+        let drain = |rx: &mut mpsc::Receiver<Vec<i16>>| std::iter::from_fn(|| rx.try_recv().ok()).flatten().collect::<Vec<i16>>();
+        // Nothing comes out until both inputs have audio.
+        m.push(0, &[0.25; 800]);
+        assert!(drain(&mut rx).is_empty());
+        m.push(1, &[0.25; 800]);
+        let out = drain(&mut rx);
+        assert_eq!(out.len(), 800);
+        assert!(out.iter().all(|&s| (s as f32 / 32767.0 - 0.5).abs() < 0.01), "inputs are summed");
+        // Input 1 goes quiet: past a quarter second, input 0 plays on alone.
+        for _ in 0..6 {
+            m.push(0, &[0.25; 800]);
+        }
+        let out = drain(&mut rx);
+        assert_eq!(out.len(), 4800);
+        assert!(out.iter().all(|&s| (s as f32 / 32767.0 - 0.25).abs() < 0.01));
     }
 
     #[test]

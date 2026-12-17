@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::features::Feature;
-use crate::providers::schema::{Choice, Effect, Field, Kind, fill_defaults, get_bool, get_str};
+use crate::providers::schema::{Choice, Effect, Field, Kind, fill_defaults, get_bool, get_str, get_values};
 use crate::providers::{Provider, Settings, fill};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,12 +55,11 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
         .with_effect(Effect::RestartRecording),
         Field::new(
             "device",
-            "Input device",
-            "Microphone to record from, or System audio to transcribe what's playing (a call or a video).",
-            Kind::Select {
-                default: "",
+            "Input devices",
+            "Microphones to record from, and System audio to transcribe what's playing (a call or a video). \
+             Pick several to record them together, such as your microphone and the other side of a call.",
+            Kind::MultiSelect {
                 options: vec![Choice::new("", "System default"), Choice::new(crate::audio::SYSTEM_AUDIO, crate::audio::SYSTEM_AUDIO_LABEL)],
-                custom: false,
                 dynamic: Some("devices"),
             },
         )
@@ -154,8 +153,19 @@ impl Config {
         get_str(&self.general, "provider")
     }
 
-    pub fn device(&self) -> String {
-        get_str(&self.general, "device")
+    /// The inputs to record from: device names, [`crate::audio::SYSTEM_AUDIO`],
+    /// or an empty string for the system default. Never empty.
+    pub fn devices(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for d in get_values(&self.general, "device") {
+            if !v.contains(&d) {
+                v.push(d);
+            }
+        }
+        if v.is_empty() {
+            v.push(String::new());
+        }
+        v
     }
 
     pub fn show_timestamps(&self) -> bool {
@@ -288,6 +298,23 @@ mod tests {
         assert_eq!(get_str(&cfg.providers["deepgram"], "language"), "ja");
         assert_eq!(get_str(&cfg.providers["deepgram"], "model"), "nova-3");
         assert!(!get_bool(&cfg.features["mcp"], "http_enabled"), "features get their defaults too");
+    }
+
+    #[test]
+    fn device_was_a_single_value() {
+        let providers = registry();
+        let mut cfg: Config = toml::from_str("[general]\ndevice = \"@system\"\n").unwrap();
+        cfg.fill(&providers);
+        assert_eq!(cfg.devices(), vec!["@system"]);
+        let mut cfg: Config = toml::from_str("[general]\ndevice = \"\"\n").unwrap();
+        cfg.fill(&providers);
+        assert_eq!(cfg.devices(), vec![""], "the system default");
+        let mut cfg: Config = toml::from_str("[general]\ndevice = []\n").unwrap();
+        cfg.fill(&providers);
+        assert_eq!(cfg.devices(), vec![""], "nothing picked records the system default");
+        let mut cfg: Config = toml::from_str("[general]\ndevice = [\"Mic\", \"@system\", \"Mic\"]\n").unwrap();
+        cfg.fill(&providers);
+        assert_eq!(cfg.devices(), vec!["Mic", "@system"]);
     }
 
     #[test]

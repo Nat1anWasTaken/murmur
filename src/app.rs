@@ -63,6 +63,7 @@ pub enum Action {
     ModalButton(usize),
     PickerItem(usize),
     PickerRefresh,
+    PickerApply,
     /// Swallows clicks inside a modal.
     Nothing,
 }
@@ -123,7 +124,6 @@ pub struct InputModal {
 
 pub enum PickerKind {
     Provider,
-    Device,
     Field { scope: Scope, key: String, source: Option<&'static str> },
     Speaker,
 }
@@ -139,6 +139,9 @@ pub struct Picker {
     pub loading: bool,
     pub current: String,
     pub refreshable: bool,
+    /// Several items can be checked; `checked` holds their values until applied.
+    pub multi: bool,
+    pub checked: Vec<String>,
 }
 
 impl Picker {
@@ -238,7 +241,8 @@ pub struct App {
     rec_total: Duration,
     rec_since: Option<Instant>,
     pub level: Level,
-    pub capture_device: Option<String>,
+    /// What the running capture records from.
+    pub capture_devices: Vec<String>,
     pub scroll: usize,
     pub follow: bool,
     pub view_height: usize,
@@ -291,7 +295,7 @@ impl App {
             rec_total: Duration::ZERO,
             rec_since: None,
             level: Level::default(),
-            capture_device: None,
+            capture_devices: vec![],
             scroll: 0,
             follow: true,
             view_height: 10,
@@ -455,7 +459,7 @@ impl App {
 
     /// Select options with any fetched ones merged in.
     pub fn options_for(&self, f: &Field) -> Vec<Choice> {
-        let Kind::Select { options, dynamic, .. } = &f.kind else { return vec![] };
+        let (Kind::Select { options, dynamic, .. } | Kind::MultiSelect { options, dynamic }) = &f.kind else { return vec![] };
         let mut v = options.clone();
         if let Some(src) = dynamic {
             let extra: Vec<Choice> = match *src {
@@ -472,14 +476,20 @@ impl App {
     }
 
     pub fn device_label(&self) -> String {
-        if let Some(d) = &self.capture_device {
-            return d.clone();
+        if !self.capture_devices.is_empty() {
+            return self.capture_devices.join(" + ");
         }
-        let d = self.cfg.device();
-        if d == audio::SYSTEM_AUDIO {
-            return audio::SYSTEM_AUDIO_LABEL.into();
-        }
-        if d.is_empty() { self.default_device.clone().unwrap_or_else(|| "System default".into()) } else { d }
+        let names: Vec<String> = self
+            .cfg
+            .devices()
+            .into_iter()
+            .map(|d| match d.as_str() {
+                audio::SYSTEM_AUDIO => audio::SYSTEM_AUDIO_LABEL.into(),
+                "" => self.default_device.clone().unwrap_or_else(|| "System default".into()),
+                _ => d,
+            })
+            .collect();
+        names.join(" + ")
     }
 
     fn save_config(&mut self) {
@@ -602,17 +612,19 @@ impl App {
         let settings = self.cfg.settings(p.id());
         let (tx, rx) = mpsc::channel::<Vec<i16>>(400);
         let (capture, dummy) = if p.needs_audio() {
-            match Capture::start(&self.cfg.device(), p.sample_rate(), tx, self.level.clone()) {
+            match Capture::start(&self.cfg.devices(), p.sample_rate(), tx, self.level.clone()) {
                 Ok(c) => (Some(c), None),
                 Err(e) => return Err(StartError::Other(format!("Microphone: {e:#}"))),
             }
         } else {
             (None, Some(tx))
         };
-        if let Some(c) = capture.as_ref().filter(|c| c.fell_back) {
-            self.toast_err(format!("\"{}\" isn't available; recording from {}", self.cfg.device(), c.device));
+        if let Some(c) = capture.as_ref().filter(|c| !c.missing.is_empty()) {
+            let missing = c.missing.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
+            let verb = if c.missing.len() == 1 { "isn't" } else { "aren't" };
+            self.toast_err(format!("{missing} {verb} available; recording from {}", c.devices.join(" + ")));
         }
-        self.capture_device = capture.as_ref().map(|c| c.device.clone());
+        self.capture_devices = capture.as_ref().map(|c| c.devices.clone()).unwrap_or_default();
         if self.started_at.is_none() {
             self.started_at = Some(chrono::Local::now());
         }
@@ -648,7 +660,7 @@ impl App {
         if let Some(mut s) = self.session.take() {
             s.capture.take();
         }
-        self.capture_device = None;
+        self.capture_devices.clear();
         self.transcript.set_interim(vec![]);
         self.rec = Rec::Idle;
         self.level.set(0.0);
@@ -1058,6 +1070,8 @@ impl App {
             loading: false,
             current,
             refreshable,
+            multi: false,
+            checked: vec![],
         }));
     }
 
@@ -1082,12 +1096,24 @@ impl App {
 
     fn pick_device(&mut self) {
         self.refresh_devices();
-        let mut items = vec![Choice::new("", "System default"), Choice::new(audio::SYSTEM_AUDIO, audio::SYSTEM_AUDIO_LABEL)];
-        items.extend(self.devices.iter().map(|d| Choice::same(d)));
-        self.open_picker("Input device", items, PickerKind::Device, self.cfg.device(), false, false);
+        if let Some(f) = self.scope_fields(&Scope::General).into_iter().find(|f| f.key == "device") {
+            self.open_field_picker(Scope::General, &f);
+        }
     }
 
     fn open_field_picker(&mut self, scope: Scope, f: &Field) {
+        if let Kind::MultiSelect { dynamic, .. } = &f.kind {
+            let kind = PickerKind::Field { scope: scope.clone(), key: f.key.to_string(), source: *dynamic };
+            let checked = schema::get_values(&self.scope_table(&scope), f.key);
+            self.open_picker(f.label, self.options_for(f), kind, String::new(), false, false);
+            if let Some(Modal::Picker(p)) = &mut self.modal {
+                p.multi = true;
+                p.checked = checked;
+                p.selected = p.items.iter().position(|c| p.checked.contains(&c.value)).unwrap_or(0);
+                p.offset = p.selected.saturating_sub(5);
+            }
+            return;
+        }
         let Kind::Select { custom, dynamic, .. } = &f.kind else { return };
         let current = get_str(&self.scope_table(&scope), f.key);
         let items = self.options_for(f);
@@ -1131,6 +1157,18 @@ impl App {
     }
 
     fn picker_choose(&mut self, idx: usize) {
+        if let Some(Modal::Picker(p)) = &mut self.modal
+            && p.multi
+        {
+            if let Some(c) = p.visible().get(idx) {
+                p.selected = idx;
+                match p.checked.iter().position(|v| *v == c.value) {
+                    Some(i) => _ = p.checked.remove(i),
+                    None => p.checked.push(c.value.clone()),
+                }
+            }
+            return;
+        }
         let Some(Modal::Picker(p)) = self.modal.take() else { return };
         let Some(choice) = p.visible().get(idx).cloned() else {
             self.modal = Some(Modal::Picker(p));
@@ -1138,10 +1176,21 @@ impl App {
         };
         match p.kind {
             PickerKind::Provider => self.set_value(&Scope::General, "provider", choice.value.into()),
-            PickerKind::Device => self.set_value(&Scope::General, "device", choice.value.into()),
             PickerKind::Field { scope, key, .. } => self.set_value(&scope, &key, choice.value.into()),
             PickerKind::Speaker => self.rename_speaker(choice.value),
         }
+    }
+
+    /// Save a multi-select picker's checked items, in the list's order.
+    fn picker_apply(&mut self) {
+        let Some(Modal::Picker(p)) = self.modal.take() else { return };
+        let PickerKind::Field { scope, key, .. } = &p.kind else { return };
+        let mut values: Vec<String> = p.items.iter().filter(|c| p.checked.contains(&c.value)).map(|c| c.value.clone()).collect();
+        // Keep a checked value that is no longer listed, such as an unplugged device.
+        let unlisted: Vec<String> = p.checked.iter().filter(|v| !values.contains(v)).cloned().collect();
+        values.extend(unlisted);
+        let v = toml::Value::Array(values.into_iter().map(toml::Value::String).collect());
+        self.set_value(scope, key, v);
     }
 
     // ---------- settings ----------
@@ -1238,6 +1287,7 @@ impl App {
         let raw = input.value.trim().to_string();
         let v: Result<toml::Value, String> = match &f.kind {
             Kind::Secret { .. } | Kind::Text { .. } | Kind::Select { .. } => Ok(raw.into()),
+            Kind::MultiSelect { .. } => return,
             Kind::Tags { .. } => Ok(schema::parse_tags(&raw)),
             Kind::Int { min, max, .. } => {
                 raw.parse::<i64>().map(|n| n.clamp(*min, *max).into()).map_err(|_| format!("\"{raw}\" isn't a whole number"))
@@ -1270,7 +1320,7 @@ impl App {
                     let v = !get_bool(&self.scope_table(&scope), f.key);
                     self.set_value(&scope, f.key, v.into());
                 }
-                Kind::Select { .. } => self.open_field_picker(scope, &f),
+                Kind::Select { .. } | Kind::MultiSelect { .. } => self.open_field_picker(scope, &f),
                 _ => self.begin_edit(idx),
             },
             Item::Button(b) => self.press(&scope, b.id),
@@ -1585,6 +1635,11 @@ impl App {
                 match k.code {
                     KeyCode::Esc => self.modal = None,
                     _ if ctrl_c(&k) => self.modal = None,
+                    KeyCode::Enter if p.multi => self.picker_apply(),
+                    KeyCode::Char(' ') if p.multi => {
+                        let i = p.selected;
+                        self.picker_choose(i);
+                    }
                     KeyCode::Enter => {
                         let i = p.selected;
                         self.picker_choose(i);
@@ -1732,6 +1787,7 @@ impl App {
             },
             Action::PickerItem(i) => self.picker_choose(i),
             Action::PickerRefresh => self.picker_refresh(),
+            Action::PickerApply => self.picker_apply(),
             Action::Nothing => {}
         }
     }
@@ -1887,6 +1943,30 @@ mod tests {
         assert_eq!(v.last().unwrap().value, "xx-YY");
         a.picker_choose(v.len() - 1);
         assert_eq!(get_str(&a.cfg.settings("deepgram"), "language"), "xx-YY");
+    }
+
+    #[test]
+    fn device_picker_checks_several() {
+        let mut a = app();
+        a.devices = vec!["Mic A".into(), "Mic B".into()];
+        let f = a.scope_fields(&Scope::General).into_iter().find(|f| f.key == "device").unwrap();
+        a.open_field_picker(Scope::General, &f);
+        let Some(Modal::Picker(p)) = &a.modal else { panic!() };
+        assert!(p.multi);
+        let pos = |v: &str| p.visible().iter().position(|c| c.value == v).unwrap();
+        let (mic_b, system) = (pos("Mic B"), pos(audio::SYSTEM_AUDIO));
+        a.picker_choose(mic_b);
+        a.picker_choose(system);
+        assert!(a.modal.is_some(), "checking an item keeps the list open");
+        a.picker_apply();
+        assert!(a.modal.is_none());
+        assert_eq!(a.cfg.devices(), vec![audio::SYSTEM_AUDIO, "Mic B"], "saved in the list's order");
+        assert_eq!(a.device_label(), format!("{} + Mic B", audio::SYSTEM_AUDIO_LABEL));
+        // Unchecking one leaves the other.
+        a.open_field_picker(Scope::General, &f);
+        a.picker_choose(system);
+        a.picker_apply();
+        assert_eq!(a.cfg.devices(), vec!["Mic B"]);
     }
 
     #[test]

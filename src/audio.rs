@@ -16,6 +16,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use tokio::sync::mpsc;
 
+use crate::recording::Tap;
+
 /// Input level (RMS, 0..1) stored as f32 bits for the UI meter.
 #[derive(Clone, Default)]
 pub struct Level(Arc<AtomicU32>);
@@ -59,14 +61,14 @@ pub struct Capture {
 impl Capture {
     /// Start capturing from every device in `devices`, mixed into one stream.
     /// Each is a name from `list_input_devices`, [`SYSTEM_AUDIO`], or empty
-    /// for the system default.
-    pub fn start(devices: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Capture> {
+    /// for the system default. `tap` gets a copy of everything captured.
+    pub fn start(devices: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, tap: Option<Tap>, level: Level) -> Result<Capture> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Vec<String>, Vec<String>)>>();
         let wanted = if devices.is_empty() { vec![String::new()] } else { devices.to_vec() };
         // cpal streams aren't Send on every platform, so the streams live on their own thread.
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
-            let streams = match open_all(&wanted, rate, tx, level.clone()) {
+            let streams = match open_all(&wanted, rate, tx, tap, level.clone()) {
                 Ok((streams, names, missing)) => {
                     let _ = ready_tx.send(Ok((names, missing)));
                     streams
@@ -96,7 +98,7 @@ impl Drop for Capture {
 
 type Opened = (Vec<cpal::Stream>, Vec<String>, Vec<String>);
 
-fn open_all(wanted: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Result<Opened> {
+fn open_all(wanted: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, tap: Option<Tap>, level: Level) -> Result<Opened> {
     let host = cpal::default_host();
     let mut sources: Vec<Source> = Vec::new();
     let mut missing = Vec::new();
@@ -110,7 +112,7 @@ fn open_all(wanted: &[String], rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Lev
             sources.push(src);
         }
     }
-    let out = Output::new(rate, tx, level);
+    let out = Output::new(rate, tx, tap, level);
     let mut sinks: Vec<Sink> = if sources.len() == 1 {
         vec![Sink::Direct(out)]
     } else {
@@ -264,13 +266,14 @@ struct Output {
     chunk: usize,
     pending: Vec<i16>,
     tx: mpsc::Sender<Vec<i16>>,
+    tap: Option<Tap>,
     level: Level,
 }
 
 impl Output {
-    fn new(rate: u32, tx: mpsc::Sender<Vec<i16>>, level: Level) -> Self {
+    fn new(rate: u32, tx: mpsc::Sender<Vec<i16>>, tap: Option<Tap>, level: Level) -> Self {
         let chunk = (rate / 20) as usize;
-        Self { chunk, pending: Vec::with_capacity(chunk * 2), tx, level }
+        Self { chunk, pending: Vec::with_capacity(chunk * 2), tx, tap, level }
     }
 
     fn push(&mut self, samples: &[f32]) {
@@ -279,6 +282,9 @@ impl Output {
             if self.pending.len() >= self.chunk {
                 let sq: f32 = self.pending.iter().map(|&x| (x as f32 / 32768.0).powi(2)).sum();
                 self.level.set((sq / self.pending.len() as f32).sqrt());
+                if let Some(t) = &self.tap {
+                    t.push(&self.pending);
+                }
                 // Never block the audio thread; drop audio if the network falls far behind.
                 let _ = self.tx.try_send(std::mem::replace(&mut self.pending, Vec::with_capacity(self.chunk * 2)));
             }
@@ -452,7 +458,7 @@ mod tests {
         tone.play().unwrap();
 
         let (tx, mut rx) = mpsc::channel(1024);
-        let cap = Capture::start(&[SYSTEM_AUDIO.into()], 16_000, tx, Level::default()).expect("start system audio capture");
+        let cap = Capture::start(&[SYSTEM_AUDIO.into()], 16_000, tx, None, Level::default()).expect("start system audio capture");
         eprintln!("capturing from {:?}", cap.devices);
         let (mut peak, mut samples) = (0f32, 0usize);
         let end = Instant::now() + Duration::from_secs(3);
@@ -478,7 +484,7 @@ mod tests {
     #[test]
     fn mixer_sums_inputs_and_fills_a_stalled_one() {
         let (tx, mut rx) = mpsc::channel(64);
-        let mut m = Mixer::new(2, 16_000, Output::new(16_000, tx, Level::default()));
+        let mut m = Mixer::new(2, 16_000, Output::new(16_000, tx, None, Level::default()));
         let drain = |rx: &mut mpsc::Receiver<Vec<i16>>| std::iter::from_fn(|| rx.try_recv().ok()).flatten().collect::<Vec<i16>>();
         // Nothing comes out until both inputs have audio.
         m.push(0, &[0.25; 800]);

@@ -17,6 +17,7 @@ use crate::features::{self, Button, Feature, Outcome};
 use crate::input::TextInput;
 use crate::providers::schema::{self, Choice, Effect, Field, Kind, get_bool, get_float, get_int, get_str};
 use crate::providers::{self, Diarization, EventSink, Provider, ProviderEvent, Settings};
+use crate::recording::{Recorder, with_suffix};
 use crate::transcript::Transcript;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,7 @@ enum StartError {
 struct Session {
     id: u64,
     capture: Option<Capture>,
+    recorder: Option<Recorder>,
     dummy: Option<mpsc::Sender<Vec<i16>>>,
     task: JoinHandle<()>,
     stop_at: Option<Instant>,
@@ -236,6 +238,8 @@ pub struct App {
     pub transcript: Transcript,
     pub rec: Rec,
     session: Option<Session>,
+    /// Audio files still being finished; quitting waits for them.
+    finishing: Vec<std::thread::JoinHandle<()>>,
     next_session: u64,
     restart_pending: bool,
     rec_total: Duration,
@@ -255,6 +259,9 @@ pub struct App {
     pub saved_path: Option<PathBuf>,
     /// When the current transcript's first recording started; names its file.
     started_at: Option<chrono::DateTime<chrono::Local>>,
+    /// Where the current transcript's audio is saved, without the extension,
+    /// so a transcript saved later gets the same name.
+    audio_base: Option<PathBuf>,
     last_autosave: Option<Instant>,
     /// Set after an auto save fails, so the error shows once rather than every few seconds.
     autosave_failed: bool,
@@ -290,6 +297,7 @@ impl App {
             transcript,
             rec: Rec::Idle,
             session: None,
+            finishing: vec![],
             next_session: 1,
             restart_pending: false,
             rec_total: Duration::ZERO,
@@ -307,6 +315,7 @@ impl App {
             option_cache: HashMap::new(),
             saved_path: None,
             started_at: None,
+            audio_base: None,
             last_autosave: None,
             autosave_failed: false,
             cache: None,
@@ -611,10 +620,23 @@ impl App {
         }
         let settings = self.cfg.settings(p.id());
         let (tx, rx) = mpsc::channel::<Vec<i16>>(400);
+        let first = self.started_at.is_none();
+        if first {
+            self.started_at = Some(chrono::Local::now());
+        }
+        let recorder = if p.needs_audio() { self.start_recorder(p.sample_rate()) } else { None };
         let (capture, dummy) = if p.needs_audio() {
-            match Capture::start(&self.cfg.devices(), p.sample_rate(), tx, self.level.clone()) {
+            let tap = recorder.as_ref().map(Recorder::tap);
+            match Capture::start(&self.cfg.devices(), p.sample_rate(), tx, tap, self.level.clone()) {
                 Ok(c) => (Some(c), None),
-                Err(e) => return Err(StartError::Other(format!("Microphone: {e:#}"))),
+                Err(e) => {
+                    if first {
+                        // Nothing was recorded, so the next try gets its own time and name.
+                        self.started_at = None;
+                        self.audio_base = None;
+                    }
+                    return Err(StartError::Other(format!("Microphone: {e:#}")));
+                }
             }
         } else {
             (None, Some(tx))
@@ -625,18 +647,56 @@ impl App {
             self.toast_err(format!("{missing} {verb} available; recording from {}", c.devices.join(" + ")));
         }
         self.capture_devices = capture.as_ref().map(|c| c.devices.clone()).unwrap_or_default();
-        if self.started_at.is_none() {
-            self.started_at = Some(chrono::Local::now());
+        if let Some(r) = &recorder {
+            self.toast(format!("Saving audio to {}", config::tilde(&r.path)));
         }
         let id = self.next_session;
         self.next_session += 1;
         let base = self.elapsed().as_secs_f64().max(self.transcript.duration());
         let sink = EventSink::new(self.provider_tx.clone(), id, base, p.sample_rate());
         let task = tokio::spawn(providers::run_session(p, settings, rx, sink));
-        self.session = Some(Session { id, capture, dummy, task, stop_at: None });
+        self.session = Some(Session { id, capture, recorder, dummy, task, stop_at: None });
         self.rec = Rec::Connecting;
         self.follow = true;
         Ok(())
+    }
+
+    /// Starts saving audio if that's turned on. Failing to is no reason not to transcribe.
+    fn start_recorder(&mut self, rate: u32) -> Option<Recorder> {
+        if !self.cfg.save_audio() {
+            return None;
+        }
+        let base = self.audio_base();
+        let events = self.events.clone();
+        let failed = move |path: &std::path::Path, e: std::io::Error| {
+            let text = format!("Couldn't save audio to {}: {e}", config::tilde(path));
+            tracing::error!("{text}");
+            let _ = events.send(AppEvent::Notice { text, error: true });
+        };
+        match Recorder::start(&base, rate, failed) {
+            Ok(r) => {
+                self.audio_base = Some(base);
+                Some(r)
+            }
+            Err(e) => {
+                self.toast_err(format!("Couldn't save audio in {}: {e}", config::tilde(&self.cfg.save_dir())));
+                None
+            }
+        }
+    }
+
+    /// Where to save audio, without the extension: next to the transcript, under the same name.
+    fn audio_base(&self) -> PathBuf {
+        match (&self.saved_path, &self.audio_base) {
+            (Some(p), _) => p.with_file_name(p.file_stem().unwrap_or_default()),
+            (None, Some(b)) => b.clone(),
+            (None, None) => self.new_base_in(&self.cfg.save_dir()),
+        }
+    }
+
+    /// Whether the running recording's audio is being saved.
+    pub fn saving_audio(&self) -> bool {
+        self.session.as_ref().and_then(|s| s.recorder.as_ref()).is_some_and(Recorder::is_saving)
     }
 
     pub fn stop(&mut self) {
@@ -644,13 +704,21 @@ impl App {
             // Closing the audio channel tells the provider to flush and finish.
             s.capture.take();
             s.dummy.take();
+            let recorder = s.recorder.take();
             s.stop_at = Some(Instant::now());
             self.rec = Rec::Stopping;
             if let Some(t) = self.rec_since.take() {
                 self.rec_total += t.elapsed();
             }
             self.level.set(0.0);
+            self.finish_recorder(recorder);
         }
+    }
+
+    /// Finishes an audio file without holding up the window, however slow the disk is.
+    fn finish_recorder(&mut self, recorder: Option<Recorder>) {
+        self.finishing.retain(|t| !t.is_finished());
+        self.finishing.extend(recorder.and_then(Recorder::finish));
     }
 
     fn session_ended(&mut self) {
@@ -659,6 +727,7 @@ impl App {
         }
         if let Some(mut s) = self.session.take() {
             s.capture.take();
+            self.finish_recorder(s.recorder.take());
         }
         self.capture_devices.clear();
         self.transcript.set_interim(vec![]);
@@ -678,10 +747,15 @@ impl App {
         }
     }
 
+    /// Ends the session at once and waits for audio files to be complete.
     pub fn abort(&mut self) {
         if let Some(mut s) = self.session.take() {
             s.capture.take();
             s.task.abort();
+            self.finish_recorder(s.recorder.take());
+        }
+        for t in self.finishing.drain(..) {
+            let _ = t.join();
         }
     }
 
@@ -769,11 +843,21 @@ impl App {
 
     /// A file in `dir` named after when the transcript started, never one that exists.
     fn new_file_in(&self, dir: &std::path::Path) -> PathBuf {
+        let ext = format!(".{}", self.cfg.export_ext());
+        self.audio_base
+            .as_ref()
+            .filter(|b| b.parent() == Some(dir))
+            .map(|b| with_suffix(b, &ext))
+            .filter(|p| !p.exists())
+            .unwrap_or_else(|| with_suffix(&self.new_base_in(dir), &ext))
+    }
+
+    /// A path in `dir`, without an extension, that no transcript or audio file uses.
+    fn new_base_in(&self, dir: &std::path::Path) -> PathBuf {
         let stem = self.started_at.unwrap_or_else(chrono::Local::now).format("%Y-%m-%d_%H%M").to_string();
-        let ext = self.cfg.export_ext();
         (1..)
-            .map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") }))
-            .find(|p| !p.exists())
+            .map(|n| dir.join(if n == 1 { stem.clone() } else { format!("{stem}-{n}") }))
+            .find(|b| [".md", ".txt", ".wav"].iter().all(|ext| !with_suffix(b, ext).exists()))
             .expect("some name is free")
     }
 
@@ -846,13 +930,27 @@ impl App {
     fn clear(&mut self) {
         self.transcript.clear();
         self.saved_path = None;
+        self.audio_base = None;
         self.started_at = if self.session.is_some() { Some(chrono::Local::now()) } else { None };
+        self.switch_recorder();
         self.scroll = 0;
         self.follow = true;
         if self.session.is_none() {
             self.rec_total = Duration::ZERO;
         }
         self.toast("Transcript cleared");
+    }
+
+    /// Gives the new transcript its own audio file. The old one is kept.
+    fn switch_recorder(&mut self) {
+        let base = self.audio_base();
+        let Some(r) = self.session.as_mut().and_then(|s| s.recorder.as_mut()) else {
+            return;
+        };
+        match r.switch(&base) {
+            Ok(()) => self.audio_base = Some(base),
+            Err(e) => self.toast_err(format!("Couldn't start a new audio file, so audio still goes to the old one: {e}")),
+        }
     }
 
     pub fn request_quit(&mut self) {
@@ -1871,6 +1969,59 @@ mod tests {
             assert_eq!(second, dir.join(format!("{stem}-2.md")));
         }
         assert!(std::fs::read_to_string(&first).unwrap().contains("world"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audio_and_transcript_share_a_name() {
+        let dir = std::env::temp_dir().join(format!("murmur-saveaudio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = app();
+        assert!(a.start_recorder(16_000).is_none(), "off by default");
+        a.cfg.general.insert("save_audio".into(), true.into());
+        a.cfg.general.insert("auto_save".into(), true.into());
+        a.cfg.general.insert("save_dir".into(), dir.to_string_lossy().into_owned().into());
+        a.started_at = Some(chrono::Local::now());
+        let stem = a.started_at.unwrap().format("%Y-%m-%d_%H%M").to_string();
+        // An earlier transcript already has this minute's name.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{stem}.txt")), "").unwrap();
+
+        // The audio file comes first; the transcript takes its name.
+        let r = a.start_recorder(16_000).unwrap();
+        r.tap().push(&[1; 800]);
+        assert_eq!(r.path, dir.join(format!("{stem}-2.wav")));
+        a.transcript.push(vec![providers::Utt::new(None, "hello", 0.0, 1.0)]);
+        a.autosave();
+        assert_eq!(a.saved_path, Some(dir.join(format!("{stem}-2.md"))));
+        drop(r);
+
+        // Recording again adds a part.
+        let r = a.start_recorder(16_000).unwrap();
+        r.tap().push(&[2; 800]);
+        assert_eq!(r.path, dir.join(format!("{stem}-2_part2.wav")));
+
+        // Clearing while recording moves on to a new name and keeps the old audio.
+        let tap = r.tap();
+        let task = tokio::runtime::Builder::new_current_thread().build().unwrap().spawn(async {});
+        a.session = Some(Session { id: 1, capture: None, recorder: Some(r), dummy: None, task, stop_at: None });
+        assert!(a.saving_audio());
+        a.request_clear();
+        tap.push(&[3; 800]);
+        let third = a.session.as_ref().unwrap().recorder.as_ref().unwrap().path.clone();
+        a.stop();
+        assert!(!a.saving_audio());
+        a.abort();
+        a.transcript.push(vec![providers::Utt::new(None, "again", 0.0, 1.0)]);
+        a.autosave();
+        assert_eq!(a.saved_path, Some(third.with_extension("md")));
+        for (path, v) in [(dir.join(format!("{stem}-2.wav")), 1), (dir.join(format!("{stem}-2_part2.wav")), 2), (third, 3)] {
+            assert_eq!(std::fs::read(path).unwrap(), providers::vad::wav(&[v; 800], 16_000));
+        }
+
+        // A transcript saved elsewhere under another name takes later audio with it.
+        a.saved_path = Some(dir.join("sub").join("team.sync.md"));
+        assert_eq!(a.audio_base(), dir.join("sub").join("team.sync"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

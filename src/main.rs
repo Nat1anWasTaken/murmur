@@ -8,6 +8,7 @@ mod input;
 mod ipc;
 mod mcp;
 mod providers;
+mod recording;
 mod skill;
 mod transcript;
 mod ui;

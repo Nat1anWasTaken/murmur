@@ -238,6 +238,8 @@ pub struct App {
     pub transcript: Transcript,
     pub rec: Rec,
     session: Option<Session>,
+    /// Audio files still being finished; quitting waits for them.
+    finishing: Vec<std::thread::JoinHandle<()>>,
     next_session: u64,
     restart_pending: bool,
     rec_total: Duration,
@@ -295,6 +297,7 @@ impl App {
             transcript,
             rec: Rec::Idle,
             session: None,
+            finishing: vec![],
             next_session: 1,
             restart_pending: false,
             rec_total: Duration::ZERO,
@@ -701,14 +704,21 @@ impl App {
             // Closing the audio channel tells the provider to flush and finish.
             s.capture.take();
             s.dummy.take();
-            s.recorder.take();
+            let recorder = s.recorder.take();
             s.stop_at = Some(Instant::now());
             self.rec = Rec::Stopping;
             if let Some(t) = self.rec_since.take() {
                 self.rec_total += t.elapsed();
             }
             self.level.set(0.0);
+            self.finish_recorder(recorder);
         }
+    }
+
+    /// Finishes an audio file without holding up the window, however slow the disk is.
+    fn finish_recorder(&mut self, recorder: Option<Recorder>) {
+        self.finishing.retain(|t| !t.is_finished());
+        self.finishing.extend(recorder.and_then(Recorder::finish));
     }
 
     fn session_ended(&mut self) {
@@ -717,6 +727,7 @@ impl App {
         }
         if let Some(mut s) = self.session.take() {
             s.capture.take();
+            self.finish_recorder(s.recorder.take());
         }
         self.capture_devices.clear();
         self.transcript.set_interim(vec![]);
@@ -736,10 +747,15 @@ impl App {
         }
     }
 
+    /// Ends the session at once and waits for audio files to be complete.
     pub fn abort(&mut self) {
         if let Some(mut s) = self.session.take() {
             s.capture.take();
             s.task.abort();
+            self.finish_recorder(s.recorder.take());
+        }
+        for t in self.finishing.drain(..) {
+            let _ = t.join();
         }
     }
 
@@ -1995,6 +2011,7 @@ mod tests {
         let third = a.session.as_ref().unwrap().recorder.as_ref().unwrap().path.clone();
         a.stop();
         assert!(!a.saving_audio());
+        a.abort();
         a.transcript.push(vec![providers::Utt::new(None, "again", 0.0, 1.0)]);
         a.autosave();
         assert_eq!(a.saved_path, Some(third.with_extension("md")));

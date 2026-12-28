@@ -161,7 +161,8 @@ those files directly.
 
 If the user turned on Save audio, the recording is next to the transcript under
 the same name: `.wav`, then `_part2.wav` and so on for each time recording was
-started again.
+started again. If the user saved the transcript under another name or folder,
+earlier audio stays in `save_dir`, named after the time recording started.
 
 `config.toml` holds the user's API keys, so don't read the whole file: look up
 the one setting with `grep '^save_dir' ~/.config/murmur/config.toml`.

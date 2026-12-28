@@ -13,11 +13,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
 use crate::providers::pcm_bytes;
-use crate::providers::vad::wav_header;
+use crate::providers::vad::{WAV_MAX_DATA, wav_header};
 
 enum Msg {
     Audio(Vec<i16>),
-    Switch(PathBuf, File),
+    Switch(Wav),
     Finish,
 }
 
@@ -31,12 +31,14 @@ impl Tap {
     }
 }
 
-/// Writes one recording. Dropping it finishes the file.
+/// Writes one recording. Dropping it finishes the file and waits for that;
+/// [`Recorder::finish`] doesn't wait.
 pub struct Recorder {
     tx: Sender<Msg>,
     thread: Option<JoinHandle<()>>,
+    rate: u32,
     failed: Arc<AtomicBool>,
-    /// The file being written.
+    /// The file it started with.
     pub path: PathBuf,
 }
 
@@ -44,12 +46,18 @@ impl Recorder {
     /// Record to a new file named after `base`, a path without an extension.
     /// `on_error` is called if writing fails later on.
     pub fn start(base: &Path, rate: u32, on_error: impl Fn(&Path, io::Error) + Send + 'static) -> io::Result<Self> {
-        let (path, file) = create(base)?;
+        let wav = Wav::create(base, rate)?;
+        let path = wav.path.clone();
         let (tx, rx) = channel();
         let failed = Arc::new(AtomicBool::new(false));
-        let (p, flag) = (path.clone(), failed.clone());
-        let thread = std::thread::Builder::new().name("recorder".into()).spawn(move || write_all(rx, p, file, rate, &flag, on_error))?;
-        Ok(Self { tx, thread: Some(thread), failed, path })
+        let flag = failed.clone();
+        let thread = std::thread::Builder::new()
+            .name("recorder".into())
+            .spawn(move || write_all(rx, wav, WAV_MAX_DATA, &flag, on_error))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })?;
+        Ok(Self { tx, thread: Some(thread), rate, failed, path })
     }
 
     pub fn tap(&self) -> Tap {
@@ -58,10 +66,17 @@ impl Recorder {
 
     /// Finish the current file and continue in a new one named after `base`.
     pub fn switch(&mut self, base: &Path) -> io::Result<()> {
-        let (path, file) = create(base)?;
-        self.path = path.clone();
-        let _ = self.tx.send(Msg::Switch(path, file));
+        let wav = Wav::create(base, self.rate)?;
+        self.path = wav.path.clone();
+        let _ = self.tx.send(Msg::Switch(wav));
         Ok(())
+    }
+
+    /// Finish the file in the background. Join the thread before exiting, or
+    /// audio still queued for a slow disk is lost.
+    pub fn finish(mut self) -> Option<JoinHandle<()>> {
+        let _ = self.tx.send(Msg::Finish);
+        self.thread.take()
     }
 
     /// Whether audio is still reaching the file.
@@ -102,40 +117,60 @@ fn create(base: &Path) -> io::Result<(PathBuf, File)> {
     }
 }
 
-fn write_all(rx: Receiver<Msg>, path: PathBuf, file: File, rate: u32, failed: &AtomicBool, on_error: impl Fn(&Path, io::Error)) {
-    let mut wav = Some(Wav::new(path, file, rate));
-    let finish = |wav: &mut Option<Wav>| {
-        if let Some(w) = wav.take() {
-            let path = w.path.clone();
-            if let Err(e) = w.finish() {
-                on_error(&path, e);
-            }
+/// The writer thread. A file that would pass `max` bytes of audio continues in another part.
+fn write_all(rx: Receiver<Msg>, wav: Wav, max: u64, failed: &AtomicBool, on_error: impl Fn(&Path, io::Error)) {
+    let mut wav = Some(wav);
+    let finish = |wav: Wav| {
+        let path = wav.path.clone();
+        if let Err(e) = wav.finish() {
+            on_error(&path, e);
         }
     };
     while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Audio(samples) => {
-                if let Some(w) = &mut wav
-                    && let Err(e) = w.write(&samples)
-                {
-                    failed.store(true, Ordering::Relaxed);
-                    on_error(&w.path, e);
-                    // What was written so far stays playable: the header was right a moment ago.
-                    wav = None;
+                // Gone after an error: nothing more is saved until the next file.
+                let Some(mut w) = wav.take() else { continue };
+                if w.len + samples.len() as u64 * 2 > max {
+                    let next = Wav::create(&w.base, w.rate);
+                    let path = w.path.clone();
+                    finish(w);
+                    w = match next {
+                        Ok(n) => n,
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            on_error(&path, e);
+                            continue;
+                        }
+                    };
+                }
+                match w.write(&samples) {
+                    Ok(()) => wav = Some(w),
+                    Err(e) => {
+                        failed.store(true, Ordering::Relaxed);
+                        // Make everything written so far playable. Rewriting the header needs no more space.
+                        let _ = w.write_header();
+                        on_error(&w.path, e);
+                    }
                 }
             }
-            Msg::Switch(path, file) => {
-                finish(&mut wav);
-                wav = Some(Wav::new(path, file, rate));
+            Msg::Switch(next) => {
+                if let Some(w) = wav.replace(next) {
+                    finish(w);
+                }
                 failed.store(false, Ordering::Relaxed);
             }
             Msg::Finish => break,
         }
     }
-    finish(&mut wav);
+    if let Some(w) = wav {
+        finish(w);
+    }
 }
 
 struct Wav {
+    /// What the file is named after.
+    base: PathBuf,
     path: PathBuf,
     file: File,
     rate: u32,
@@ -146,8 +181,9 @@ struct Wav {
 }
 
 impl Wav {
-    fn new(path: PathBuf, file: File, rate: u32) -> Self {
-        Self { path, file, rate, len: 0, header_len: 0 }
+    fn create(base: &Path, rate: u32) -> io::Result<Self> {
+        let (path, file) = create(base)?;
+        Ok(Self { base: base.into(), path, file, rate, len: 0, header_len: 0 })
     }
 
     fn write(&mut self, samples: &[i16]) -> io::Result<()> {
@@ -247,9 +283,8 @@ mod tests {
     #[test]
     fn header_is_valid_before_the_file_is_finished() {
         let dir = temp("crash");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (path, file) = create(&dir.join("a")).unwrap();
-        let mut w = Wav::new(path.clone(), file, 16_000);
+        let mut w = Wav::create(&dir.join("a"), 16_000).unwrap();
+        let path = w.path.clone();
         w.write(&[5; 16_000]).unwrap();
         // Dropped without finishing, as in a crash.
         drop(w);
@@ -260,11 +295,9 @@ mod tests {
     #[test]
     fn write_errors_are_reported_once() {
         let dir = temp("fail");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.wav");
-        std::fs::write(&path, "").unwrap();
+        let mut w = Wav::create(&dir.join("a"), 16_000).unwrap();
         // A read-only handle fails like a full disk would.
-        let file = File::open(&path).unwrap();
+        w.file = File::open(&w.path).unwrap();
         let (tx, rx) = channel();
         for _ in 0..3 {
             tx.send(Msg::Audio(vec![0; 800])).unwrap();
@@ -272,9 +305,25 @@ mod tests {
         drop(tx);
         let failed = AtomicBool::new(false);
         let errors = std::cell::Cell::new(0);
-        write_all(rx, path, file, 16_000, &failed, |_, _| errors.set(errors.get() + 1));
+        write_all(rx, w, WAV_MAX_DATA, &failed, |_, _| errors.set(errors.get() + 1));
         assert_eq!(errors.get(), 1);
         assert!(failed.load(Ordering::Relaxed));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn continues_in_another_part_at_the_size_limit() {
+        let dir = temp("limit");
+        let (tx, rx) = channel();
+        for v in 1..=3 {
+            tx.send(Msg::Audio(vec![v; 800])).unwrap();
+        }
+        tx.send(Msg::Finish).unwrap();
+        // Room for two chunks of 1600 bytes, not three.
+        let w = Wav::create(&dir.join("a"), 16_000).unwrap();
+        write_all(rx, w, 3200, &AtomicBool::new(false), |p, e| panic!("{}: {e}", p.display()));
+        assert_eq!(std::fs::read(dir.join("a.wav")).unwrap(), wav(&[[1; 800], [2; 800]].concat(), 16_000));
+        assert_eq!(std::fs::read(dir.join("a_part2.wav")).unwrap(), wav(&[3; 800], 16_000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

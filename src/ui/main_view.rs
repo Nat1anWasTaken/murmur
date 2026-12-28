@@ -48,7 +48,7 @@ fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     let saving = if app.saving_audio() { " · saving audio" } else { "" };
     let (status, fg, bg) = match app.rec {
         Rec::Idle => ("○ Ready".to_string(), Color::White, CHIP),
-        Rec::Connecting => ("◌ Connecting…".to_string(), Color::Black, WARN),
+        Rec::Connecting => (format!("◌ Connecting…{saving}"), Color::Black, WARN),
         Rec::Recording => (format!("{} REC {}{saving}", if blink { "●" } else { " " }, clock(app.elapsed().as_secs_f64())), Color::White, REC),
         Rec::Stopping => ("◌ Finishing…".to_string(), Color::Black, WARN),
     };

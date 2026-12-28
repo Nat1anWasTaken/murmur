@@ -143,10 +143,12 @@ pub fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
     v
 }
 
+/// The most audio, in bytes, a WAV file can hold: its sizes are 32-bit.
+pub const WAV_MAX_DATA: u64 = u32::MAX as u64 - 37;
+
 /// The header of a mono PCM16 WAV file holding `data_len` bytes of audio.
 pub fn wav_header(data_len: u64, rate: u32) -> [u8; 44] {
-    // Sizes are 32-bit; past 4 GB (over a day) they stay at the most the format can say.
-    let data_len = data_len.min(u32::MAX as u64 - 37) as u32;
+    let data_len = data_len.min(WAV_MAX_DATA) as u32;
     let mut h = [0; 44];
     h[0..4].copy_from_slice(b"RIFF");
     h[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());

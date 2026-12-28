@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.5...v0.1.6) - 2026-12-28
+
+### Added
+
+- save the audio as a WAV file next to the transcript
+
+### Fixed
+
+- finish audio files in the background and split them at 4 GB
+
 ## [0.1.5](https://github.com/Nat1anWasTaken/murmur/compare/v0.1.4...v0.1.5) - 2026-12-17
 
 ### Added

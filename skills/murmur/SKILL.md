@@ -159,6 +159,10 @@ file while it records: `<save_dir>/YYYY-MM-DD_HHMM.md`, where `save_dir` is
 the current file. For a meeting that has ended, or when murmur isn't open, read
 those files directly.
 
+If the user turned on Save audio, the recording is next to the transcript under
+the same name: `.wav`, then `_part2.wav` and so on for each time recording was
+started again.
+
 `config.toml` holds the user's API keys, so don't read the whole file: look up
 the one setting with `grep '^save_dir' ~/.config/murmur/config.toml`.
 

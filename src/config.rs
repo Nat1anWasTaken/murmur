@@ -67,7 +67,7 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
         Field::new(
             "save_dir",
             "Save folder",
-            "Where transcripts are saved by default.",
+            "Where transcripts and audio are saved by default.",
             Kind::Text { default: "~/Documents/Transcripts", placeholder: "~/Documents/Transcripts" },
         ),
         Field::new(
@@ -87,6 +87,14 @@ pub fn general_schema(providers: &[Arc<dyn Provider>]) -> Vec<Field> {
             "Keep the transcript saved to its file as you record. The file is named when the first words arrive.",
             Kind::Bool { default: true },
         ),
+        Field::new(
+            "save_audio",
+            "Save audio",
+            "Also save what you record as a WAV file next to the transcript, about 115 MB an hour with most providers. \
+             Each time you start recording makes a new file. Make sure the people you record agree to it.",
+            Kind::Bool { default: false },
+        )
+        .with_effect(Effect::RestartRecording),
         Field::new("show_timestamps", "Timestamps", "Show the time each paragraph starts.", Kind::Bool { default: true })
             .with_effect(Effect::Rerender),
         Field::new(
@@ -187,6 +195,10 @@ impl Config {
 
     pub fn auto_save(&self) -> bool {
         get_bool(&self.general, "auto_save")
+    }
+
+    pub fn save_audio(&self) -> bool {
+        get_bool(&self.general, "save_audio")
     }
 
     pub fn save_dir(&self) -> PathBuf {
